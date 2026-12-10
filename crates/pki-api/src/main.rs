@@ -3,19 +3,18 @@
 //! 基于 axum 提供 REST 接口，并通过 sqlx 连接 PostgreSQL。
 //! 管理后台（`pki-admin`）通过本服务暴露的 HTTP 接口进行交互。
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    routing::get,
-    Json, Router,
-};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use pki_core::{ServiceStatus, APP_NAME};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use tower_http::trace::TraceLayer;
+use tracing::{error, info};
 
-/// 服务监听地址。
-const LISTEN_ADDR: &str = "127.0.0.1:8083";
+/// 默认监听地址（可由环境变量 `PKI_API_ADDR` 覆盖）。
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8083";
+
+/// 默认数据库连接池上限（可由环境变量 `PKI_DB_MAX_CONNS` 覆盖）。
+const DEFAULT_DB_MAX_CONNS: u32 = 5;
 
 /// 应用共享状态（通过 axum `State` 注入各 handler）。
 #[derive(Clone)]
@@ -28,33 +27,56 @@ struct AppState {
 async fn main() {
     // 加载 .env（若不存在则忽略）。请勿将 .env 提交到 Git。
     let _ = dotenvy::dotenv();
+    init_tracing();
 
     // 数据库连接串由 .env 提供，避免硬编码凭据。
     let database_url =
         std::env::var("DATABASE_URL").expect("未设置 DATABASE_URL（请在 .env 中配置）");
 
+    let max_connections = std::env::var("PKI_DB_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_DB_MAX_CONNS);
+
+    let listen_addr =
+        std::env::var("PKI_API_ADDR").unwrap_or_else(|_| DEFAULT_LISTEN_ADDR.to_string());
+
     // 使用 connect_lazy 延迟建立连接：数据库暂不可用时服务仍能启动，
     // 真正的连接在首次使用连接池时发生。
     let pool = PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(max_connections)
         .connect_lazy(&database_url)
         .expect("DATABASE_URL 格式无效");
 
-    let state = AppState { db: pool };
+    let app = build_router(AppState { db: pool });
 
-    let app = Router::new()
+    info!(addr = %listen_addr, app = APP_NAME, "REST API 服务启动");
+    info!("数据库健康检查：http://{listen_addr}/api/v1/db/health");
+
+    let listener = tokio::net::TcpListener::bind(&listen_addr)
+        .await
+        .expect("绑定监听地址失败");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("启动服务失败");
+}
+
+/// 初始化结构化日志（可按 `RUST_LOG` 覆盖，默认 `info`）。
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+/// 构建路由（与 `main` 解耦，便于在测试中直接调用）。
+fn build_router(state: AppState) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/db/health", get(db_health))
-        .with_state(state);
-
-    println!("{APP_NAME} REST API 服务启动于 http://{LISTEN_ADDR}");
-    println!("数据库健康检查：http://{LISTEN_ADDR}/api/v1/db/health");
-
-    let listener = tokio::net::TcpListener::bind(LISTEN_ADDR)
-        .await
-        .expect("绑定监听地址失败");
-    axum::serve(listener, app).await.expect("启动服务失败");
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 /// 健康检查接口：`GET /health`
@@ -71,7 +93,7 @@ async fn status() -> Json<ServiceStatus> {
 ///
 /// 执行 `SELECT 1` 验证数据库是否可用：
 /// - 成功返回 `200 {"database":"ok"}`
-/// - 失败返回 `503 {"database":"unavailable","error":"..."}`
+/// - 失败返回 `503 {"database":"unavailable"}`（错误详情仅写服务端日志，不外泄给客户端）
 async fn db_health(State(state): State<AppState>) -> impl IntoResponse {
     match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.db)
@@ -81,12 +103,98 @@ async fn db_health(State(state): State<AppState>) -> impl IntoResponse {
             StatusCode::OK,
             Json(serde_json::json!({ "database": "ok" })),
         ),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "database": "unavailable",
-                "error": error.to_string(),
-            })),
-        ),
+        Err(error) => {
+            error!(%error, "数据库健康检查失败");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "database": "unavailable" })),
+            )
+        }
+    }
+}
+
+/// 等待停机信号（Ctrl+C；Unix 下额外响应 SIGTERM），用于优雅停机。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.expect("监听 Ctrl+C 失败");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        signal(SignalKind::terminate())
+            .expect("监听 SIGTERM 失败")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    info!("收到停机信号，正在优雅关闭……");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// 构造指向**不可用**数据库的状态，用于失败路径测试。
+    fn unavailable_state() -> AppState {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/unavailable")
+            .expect("测试连接串应有效");
+        AppState { db: pool }
+    }
+
+    #[tokio::test]
+    async fn health_returns_ok() {
+        let app = build_router(unavailable_state());
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["app"], APP_NAME);
+        assert_eq!(value["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn db_health_returns_503_without_leaking_error() {
+        let app = build_router(unavailable_state());
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/db/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["database"], "unavailable");
+        // 关键：响应体不得包含内部错误详情（防信息泄露）。
+        assert!(value.get("error").is_none());
     }
 }
