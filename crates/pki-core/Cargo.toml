@@ -1,0 +1,11 @@
+[package]
+name = "pki-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "rust-openssl-pki 共享核心库：PKI 领域逻辑"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }

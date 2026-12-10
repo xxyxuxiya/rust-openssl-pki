@@ -1,0 +1,16 @@
+[package]
+name = "pki-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "rust-openssl-pki 管理后台桌面应用（egui/eframe）"
+
+[[bin]]
+name = "pki-admin"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38.0"
+pki-core.workspace = true
