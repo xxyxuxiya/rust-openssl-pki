@@ -26,3 +26,8 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# 审计文档与日报（不上传到远程仓库）
+/docs/
+report/
+*日报*.md
