@@ -1,0 +1,10 @@
+//! PKI 通用工具模块。
+//!
+//! 按职责拆分为多个子模块，供证书签发与管理后台复用。
+
+pub mod aead;
+pub mod digest;
+pub mod kdf;
+pub mod keys;
+pub mod pem;
+pub mod serial;

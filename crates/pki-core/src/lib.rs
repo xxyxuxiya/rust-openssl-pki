@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod utils;
+
 /// 应用名称（对外展示用）。
 pub const APP_NAME: &str = "rust-openssl-pki";
 
