@@ -719,14 +719,10 @@ impl Render for PkiAdminApp {
 impl PkiAdminApp {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let p = self.palette();
-        h_flex()
+        TitleBar::new()
             .w_full()
-            .items_center()
             .gap_2()
-            .px_3()
-            .py_2()
             .bg(rgb(p.panel))
-            .border_b_1()
             .border_color(rgb(p.border))
             .child(
                 Label::new("rust-openssl-pki 管理后台（GPUI）")
@@ -1699,18 +1695,16 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1280.), px(820.)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("rust-openssl-pki 管理后台（GPUI）".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1280.), px(820.)),
+                cx,
+            )));
+            options.titlebar = Some(TitlebarOptions {
+                title: Some("rust-openssl-pki 管理后台（GPUI）".into()),
+                ..TitleBar::title_bar_options()
+            });
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| PkiAdminApp::new(window, cx))
             })

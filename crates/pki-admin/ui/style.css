@@ -165,9 +165,10 @@ pre.code {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 1px 12px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+  user-select: none;
 }
 
 .brand {
@@ -185,6 +186,33 @@ pre.code {
 
 .toolbar-right {
   margin-left: auto;
+}
+
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin-left: 4px;
+}
+
+.window-controls .window-control {
+  width: 35px;
+  padding: 0;
+  border-radius: 0;
+}
+
+.window-controls .window-control:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.window-controls .window-control:last-child {
+  border-radius: 0 6px 6px 0;
+}
+
+.window-controls .window-close:hover {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
 }
 
 #tabbar {

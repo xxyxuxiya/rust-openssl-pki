@@ -1,5 +1,9 @@
 const invoke = window.__TAURI__.core.invoke;
 
+function appWindow() {
+  return window.__TAURI__.window.getCurrentWindow();
+}
+
 const TABS = [
   { id: "overview", title: "概览" },
   { id: "issue", title: "签发证书" },
@@ -742,6 +746,9 @@ const ACTIONS = {
     state.detailsOpen = !state.detailsOpen;
     render();
   },
+  "window-min": () => appWindow().minimize(),
+  "window-max": () => appWindow().toggleMaximize(),
+  "window-close": () => appWindow().close(),
   "create-ca": createCa,
   "generate-key": generateKey,
   "generate-csr": generateCsr,
@@ -838,5 +845,10 @@ async function init() {
   state.tplForm.name = `template-${(state.tplNames.length || 0) + 1}`;
   render();
 }
+
+document.getElementById("toolbar")?.addEventListener("dblclick", (event) => {
+  if (event.target.closest("button")) return;
+  appWindow().toggleMaximize();
+});
 
 document.addEventListener("DOMContentLoaded", init);
