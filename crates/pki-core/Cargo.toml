@@ -9,15 +9,21 @@ description = "rust-openssl-pki 共享核心库：PKI 领域逻辑"
 
 [dependencies]
 aes-gcm = "0.11.1"
+ecdsa = "0.17.1"
+flagset = "0.4.7"
 hex = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
+p12 = "0.6.3"
 p256 = "0.14.0"
 pbkdf2 = "0.13.0"
 pem = "4.0.0"
 rand = "0.10"
-rsa = "0.10.0"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
+x509-cert = { version = "0.3.1", features = ["builder"] }
+x509-parser = "0.18.1"
+yasna = { version = "0.5", features = ["std"] }

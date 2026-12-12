@@ -12,5 +12,8 @@ name = "pki-admin"
 path = "src/main.rs"
 
 [dependencies]
+dotenvy = "0.15.7"
 eframe = "0.38.0"
 pki-core.workspace = true
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
