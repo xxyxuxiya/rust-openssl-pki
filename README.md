@@ -23,10 +23,6 @@ rust-openssl-pki/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml          # CI 质量门禁：fmt / clippy / test / build
-├── .vscode/                # 调试与推荐配置
-│   ├── settings.json
-│   ├── launch.json
-│   └── extensions.json
 └── crates/
     ├── pki-core/           # 共享核心库
     │   └── src/
@@ -49,6 +45,8 @@ rust-openssl-pki/
         └── src/main.rs     # gpui-kit 界面（5 个页签）
 ```
 
+> `.vscode/`、`.agents/`、`.cargo/` 为本地配置，已由 `.gitignore` 忽略，不随仓库分发。
+
 ## 环境要求
 
 - **Rust** 1.100+（rustup 管理）。本仓库**不提交 `rust-toolchain.toml`**，避免锁定到某个补丁版本导致本地/CI 反复下载工具链；CI 统一使用最新 `stable`。
@@ -69,6 +67,7 @@ rust-openssl-pki/
 | macOS | `~/Library/Application Support/rust-openssl-pki/pki.db` |
 
 - 数据库文件（含 `-shm` / `-wal`）已被 `.gitignore` 忽略。
+- schema 通过 `PRAGMA user_version` 管理（当前 v1）；初始化/首次访问时自动迁移，旧库无需手工处理。
 - 如需覆盖默认路径（例如便携模式放到 exe 同目录），复制 `.env.example` 为 `.env` 并设置 `DATABASE_URL`；`.env` 已被忽略，**切勿提交**。
 - 从 PostgreSQL 切换：旧库中的模板数据**不会自动迁移**；如需保留请手工导出/导入。
 

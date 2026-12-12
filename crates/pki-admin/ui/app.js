@@ -435,7 +435,7 @@ function renderIssue() {
       <div class="divider"></div>
       <div class="muted">导出 P12（口令外部输入）</div>
       <div class="inline-field">
-        <span>密码</span><input type="password" data-field="p12.password" value="${esc(state.p12.password)}" />
+        <span>密码</span><input type="password" data-field="p12.password" autocomplete="new-password" />
         <span>别名</span><input data-field="p12.alias" value="${esc(state.p12.alias)}" style="max-width:120px;" />
         <span>目录</span><input data-field="p12.dir" value="${esc(state.p12.dir)}" style="max-width:160px;" />
         <button data-action="export-p12">导出 P12</button>

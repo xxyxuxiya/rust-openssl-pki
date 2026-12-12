@@ -4,6 +4,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -13,8 +15,8 @@ use gpui_kit::*;
 
 use pki_admin_core::db::TemplateDb;
 use pki_admin_core::state::{
-    parse_alg, AdminState, CaInfo, CustomOidDto, IssuedInfo, LeafOptionsDto, TemplateDto,
-    TemplateInputsDto,
+    parse_alg, AdminState, ApplyResult, CaInfo, CustomOidDto, IssuedInfo, LeafOptionsDto,
+    TemplateDto, TemplateInputsDto,
 };
 use pki_core::template;
 use pki_core::utils::x509::CertMetadata;
@@ -165,8 +167,9 @@ struct PkiAdminApp {
     details_open: bool,
     status: String,
     selected: Option<String>,
+    busy: bool,
     admin: AdminState,
-    db: TemplateDb,
+    db: Arc<TemplateDb>,
     ca: Option<CaInfo>,
     issued: Vec<IssuedInfo>,
     leaf_alg: Option<String>,
@@ -218,8 +221,9 @@ impl PkiAdminApp {
             details_open: true,
             status: "就绪".to_owned(),
             selected: None,
+            busy: false,
             admin: AdminState::default(),
-            db: TemplateDb::connect(),
+            db: Arc::new(TemplateDb::connect()),
             ca: None,
             issued: Vec::new(),
             leaf_alg: None,
@@ -283,7 +287,12 @@ impl PkiAdminApp {
     }
 
     fn refresh_templates(&mut self) {
-        match self.db.list() {
+        let rows = self.db.list();
+        self.apply_template_list(rows);
+    }
+
+    fn apply_template_list(&mut self, rows: Result<Vec<(String, String)>, String>) {
+        match rows {
             Ok(rows) => {
                 self.tpl_names = rows.into_iter().map(|(name, _)| name).collect();
                 self.db_error = None;
@@ -293,6 +302,89 @@ impl PkiAdminApp {
                 self.db_error = Some(error);
             }
         }
+    }
+
+    fn ensure_idle(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            self.status = "正在处理上一个操作，请稍候…".to_owned();
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn begin_busy(&mut self, cx: &mut Context<Self>, label: &str) -> bool {
+        if !self.ensure_idle(cx) {
+            return false;
+        }
+        self.busy = true;
+        self.status = format!("正在{label}…");
+        cx.notify();
+        true
+    }
+
+    /// 把 AdminState 移入后台线程执行，完成后回写状态，避免阻塞 UI。
+    fn spawn_admin_task<T, F, A>(
+        &mut self,
+        cx: &mut Context<Self>,
+        window: &Window,
+        label: &str,
+        work: F,
+        apply: A,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(&mut AdminState) -> T + Send + 'static,
+        A: FnOnce(&mut Self, &mut Window, &mut Context<Self>, T) + 'static,
+    {
+        if !self.begin_busy(cx, label) {
+            return;
+        }
+        let mut admin = std::mem::take(&mut self.admin);
+        let task = cx.background_executor().spawn(async move {
+            let result = work(&mut admin);
+            (admin, result)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (admin, result) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.admin = admin;
+                this.busy = false;
+                apply(this, window, cx, result);
+                this.refresh_state();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 把模板数据库操作移到后台线程，完成后回写列表/表单。
+    fn spawn_db_task<T, F, A>(
+        &mut self,
+        cx: &mut Context<Self>,
+        window: &Window,
+        label: &str,
+        work: F,
+        apply: A,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(Arc<TemplateDb>) -> T + Send + 'static,
+        A: FnOnce(&mut Self, &mut Window, &mut Context<Self>, T) + 'static,
+    {
+        if !self.begin_busy(cx, label) {
+            return;
+        }
+        let db = self.db.clone();
+        let task = cx.background_executor().spawn(async move { work(db) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                apply(this, window, cx, result);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn template_from_form(&self, cx: &App) -> TemplateDto {
@@ -313,7 +405,7 @@ impl PkiAdminApp {
         }
     }
 
-    fn do_create_ca(&mut self, cx: &mut Context<Self>) {
+    fn do_create_ca(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dn = input_value(&self.ca_dn, cx);
         let days = parse_u64(&input_value(&self.ca_days, cx), 3650);
         let path_len = parse_opt_u8(&input_value(&self.ca_path_len, cx));
@@ -325,18 +417,22 @@ impl PkiAdminApp {
                 return;
             }
         };
-        match self.admin.create_ca(alg, &dn, days, path_len) {
-            Ok(ca) => {
-                self.selected = Some("ca".to_owned());
-                self.status = format!("已创建 CA：{}", ca.dn);
-            }
-            Err(error) => self.status = format!("创建 CA 失败：{error}"),
-        }
-        self.refresh_state();
-        cx.notify();
+        self.spawn_admin_task(
+            cx,
+            window,
+            "创建 CA",
+            move |admin| admin.create_ca(alg, &dn, days, path_len),
+            |this, _, _, result| match result {
+                Ok(ca) => {
+                    this.selected = Some("ca".to_owned());
+                    this.status = format!("已创建 CA：{}", ca.dn);
+                }
+                Err(error) => this.status = format!("创建 CA 失败：{error}"),
+            },
+        );
     }
 
-    fn do_generate_key(&mut self, cx: &mut Context<Self>) {
+    fn do_generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let alg = match parse_alg(&self.leaf_alg_choice) {
             Ok(alg) => alg,
             Err(error) => {
@@ -345,15 +441,22 @@ impl PkiAdminApp {
                 return;
             }
         };
-        match self.admin.generate_key(alg) {
-            Ok(label) => self.status = format!("已生成 {label} 私钥"),
-            Err(error) => self.status = format!("生成密钥失败：{error}"),
-        }
-        self.refresh_state();
-        cx.notify();
+        self.spawn_admin_task(
+            cx,
+            window,
+            "生成密钥",
+            move |admin| admin.generate_key(alg),
+            |this, _, _, result| match result {
+                Ok(label) => this.status = format!("已生成 {label} 私钥"),
+                Err(error) => this.status = format!("生成密钥失败：{error}"),
+            },
+        );
     }
 
     fn do_generate_csr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_idle(cx) {
+            return;
+        }
         let dn = input_value(&self.leaf_dn, cx);
         match self.admin.generate_csr(&dn) {
             Ok(csr) => {
@@ -366,7 +469,7 @@ impl PkiAdminApp {
         cx.notify();
     }
 
-    fn do_issue(&mut self, cx: &mut Context<Self>) {
+    fn do_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let csr = textarea_value(&self.csr, cx);
         let days = parse_u64(&input_value(&self.leaf_days, cx), 365);
         let options = LeafOptionsDto {
@@ -393,18 +496,22 @@ impl PkiAdminApp {
                 return;
             }
         };
-        match self.admin.issue(&csr, days, &options) {
-            Ok(issued) => {
-                self.selected = Some(issued.serial.clone());
-                self.status = format!("已签发：{}", issued.subject);
-            }
-            Err(error) => self.status = format!("签发失败：{error}"),
-        }
-        self.refresh_state();
-        cx.notify();
+        self.spawn_admin_task(
+            cx,
+            window,
+            "签发证书",
+            move |admin| admin.issue(&csr, days, &options),
+            |this, _, _, result| match result {
+                Ok(issued) => {
+                    this.selected = Some(issued.serial.clone());
+                    this.status = format!("已签发：{}", issued.subject);
+                }
+                Err(error) => this.status = format!("签发失败：{error}"),
+            },
+        );
     }
 
-    fn do_export_p12(&mut self, cx: &mut Context<Self>) {
+    fn do_export_p12(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let serial = self
             .selected
             .clone()
@@ -418,28 +525,51 @@ impl PkiAdminApp {
         let password = input_value(&self.p12_password, cx);
         let alias = input_value(&self.p12_alias, cx);
         let dir = input_value(&self.p12_dir, cx);
-        match self.admin.export_p12(&serial, &password, &alias, &dir) {
-            Ok(result) => self.status = format!("已导出：{}（{} 字节）", result.path, result.size),
-            Err(error) => self.status = format!("导出 P12 失败：{error}"),
-        }
-        cx.notify();
+        self.spawn_admin_task(
+            cx,
+            window,
+            "导出 P12",
+            move |admin| admin.export_p12(&serial, &password, &alias, &dir),
+            |this, _, _, result| match result {
+                Ok(result) => {
+                    this.status = format!("已导出：{}（{} 字节）", result.path, result.size)
+                }
+                Err(error) => this.status = format!("导出 P12 失败：{error}"),
+            },
+        );
     }
 
-    fn do_template_init(&mut self, cx: &mut Context<Self>) {
-        match self.db.ensure_table() {
-            Ok(()) => {
-                self.status = "模板表已就绪".to_owned();
-                self.refresh_templates();
-            }
-            Err(error) => self.status = format!("初始化失败：{error}"),
-        }
-        cx.notify();
+    fn do_template_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_db_task(
+            cx,
+            window,
+            "初始化模板表",
+            |db| {
+                let init_result = db.ensure_table();
+                let rows = db.list();
+                (init_result, rows)
+            },
+            |this, _, _, (init_result, rows)| {
+                this.apply_template_list(rows);
+                this.status = match init_result {
+                    Ok(()) => "模板表已就绪".to_owned(),
+                    Err(error) => format!("初始化失败：{error}"),
+                };
+            },
+        );
     }
 
-    fn do_template_refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_templates();
-        self.status = format!("共 {} 个模板", self.tpl_names.len());
-        cx.notify();
+    fn do_template_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_db_task(
+            cx,
+            window,
+            "刷新模板",
+            |db| db.list(),
+            |this, _, _, rows| {
+                this.apply_template_list(rows);
+                this.status = format!("共 {} 个模板", this.tpl_names.len());
+            },
+        );
     }
 
     fn do_template_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -451,39 +581,60 @@ impl PkiAdminApp {
     }
 
     fn do_template_load(&mut self, window: &mut Window, cx: &mut Context<Self>, name: &str) {
-        match self.db.get(name) {
-            Ok(Some(asn1)) => match template::from_asn1(&asn1) {
-                Ok(template) => {
-                    let dto = TemplateDto::from_template(template);
-                    self.tpl_form = TplForm::from_dto(window, cx, &dto);
-                    self.tpl_preview = template::to_asn1(&dto.into_template());
-                    self.status = format!("已加载 {name}");
-                }
-                Err(error) => self.status = format!("解析失败：{error}"),
+        let name = name.to_owned();
+        let label = name.clone();
+        self.spawn_db_task(
+            cx,
+            window,
+            "加载模板",
+            move |db| db.get(&name),
+            move |this, window, cx, result| match result {
+                Ok(Some(asn1)) => match template::from_asn1(&asn1) {
+                    Ok(template) => {
+                        let dto = TemplateDto::from_template(template);
+                        this.tpl_form = TplForm::from_dto(window, cx, &dto);
+                        this.tpl_preview = template::to_asn1(&dto.into_template());
+                        this.status = format!("已加载 {label}");
+                    }
+                    Err(error) => this.status = format!("解析失败：{error}"),
+                },
+                Ok(None) => this.status = "模板不存在".to_owned(),
+                Err(error) => this.status = format!("读取失败：{error}"),
             },
-            Ok(None) => self.status = "模板不存在".to_owned(),
-            Err(error) => self.status = format!("读取失败：{error}"),
-        }
-        cx.notify();
+        );
     }
 
-    fn do_template_save(&mut self, cx: &mut Context<Self>) {
+    fn do_template_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dto = self.template_from_form(cx);
         if dto.name.trim().is_empty() {
             self.status = "模板名不能为空".to_owned();
             cx.notify();
             return;
         }
-        let asn1 = template::to_asn1(&dto.clone().into_template());
-        match self.db.save(&dto.name, &asn1) {
-            Ok(()) => {
-                self.status = format!("已保存模板 {}", dto.name);
-                self.refresh_templates();
-                self.tpl_preview = asn1;
-            }
-            Err(error) => self.status = format!("保存失败：{error}"),
-        }
-        cx.notify();
+        let name = dto.name.clone();
+        let work_name = name.clone();
+        let asn1 = template::to_asn1(&dto.into_template());
+        let preview = asn1.clone();
+        self.spawn_db_task(
+            cx,
+            window,
+            "保存模板",
+            move |db| {
+                let saved = db.save(&work_name, &asn1);
+                let rows = db.list();
+                (saved, rows)
+            },
+            move |this, _, _, (saved, rows)| {
+                this.apply_template_list(rows);
+                match saved {
+                    Ok(()) => {
+                        this.status = format!("已保存模板 {name}");
+                        this.tpl_preview = preview;
+                    }
+                    Err(error) => this.status = format!("保存失败：{error}"),
+                }
+            },
+        );
     }
 
     fn do_template_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -493,20 +644,32 @@ impl PkiAdminApp {
             cx.notify();
             return;
         }
-        match self.db.delete(&name) {
-            Ok(()) => {
-                self.refresh_templates();
-                self.tpl_form = TplForm::new(
-                    window,
-                    cx,
-                    &format!("template-{}", self.tpl_names.len() + 1),
-                );
-                self.tpl_preview.clear();
-                self.status = format!("已删除 {name}");
-            }
-            Err(error) => self.status = format!("删除失败：{error}"),
-        }
-        cx.notify();
+        let name_for_work = name.clone();
+        self.spawn_db_task(
+            cx,
+            window,
+            "删除模板",
+            move |db| {
+                let deleted = db.delete(&name_for_work);
+                let rows = db.list();
+                (deleted, rows)
+            },
+            move |this, window, cx, (deleted, rows)| {
+                this.apply_template_list(rows);
+                match deleted {
+                    Ok(()) => {
+                        this.tpl_form = TplForm::new(
+                            window,
+                            cx,
+                            &format!("template-{}", this.tpl_names.len() + 1),
+                        );
+                        this.tpl_preview.clear();
+                        this.status = format!("已删除 {name}");
+                    }
+                    Err(error) => this.status = format!("删除失败：{error}"),
+                }
+            },
+        );
     }
 
     fn do_template_preview(&mut self, cx: &mut Context<Self>) {
@@ -521,33 +684,40 @@ impl PkiAdminApp {
         cx: &mut Context<Self>,
         name: &str,
     ) {
-        match self.db.get(name) {
-            Ok(Some(asn1)) => match template::from_asn1(&asn1) {
-                Ok(template) => {
-                    let dto = TemplateDto::from_template(template);
-                    self.tpl_dn_inputs = dto
-                        .variable_dn
-                        .iter()
-                        .map(|_| make_input(window, cx, "", false))
-                        .collect();
-                    self.tpl_oid_inputs = dto
-                        .custom_oids
-                        .iter()
-                        .filter(|oid| oid.variable)
-                        .map(|_| make_input(window, cx, "", false))
-                        .collect();
-                    self.tpl_validity_input =
-                        make_input(window, cx, &dto.validity_days.to_string(), false);
-                    self.tpl_san_input = make_input(window, cx, "", false);
-                    self.tpl_issue = Some(dto);
-                    self.status = format!("已加载模板 {name}");
-                }
-                Err(error) => self.status = format!("解析失败：{error}"),
+        let name = name.to_owned();
+        let label = name.clone();
+        self.spawn_db_task(
+            cx,
+            window,
+            "加载签发模板",
+            move |db| db.get(&name),
+            move |this, window, cx, result| match result {
+                Ok(Some(asn1)) => match template::from_asn1(&asn1) {
+                    Ok(template) => {
+                        let dto = TemplateDto::from_template(template);
+                        this.tpl_dn_inputs = dto
+                            .variable_dn
+                            .iter()
+                            .map(|_| make_input(window, cx, "", false))
+                            .collect();
+                        this.tpl_oid_inputs = dto
+                            .custom_oids
+                            .iter()
+                            .filter(|oid| oid.variable)
+                            .map(|_| make_input(window, cx, "", false))
+                            .collect();
+                        this.tpl_validity_input =
+                            make_input(window, cx, &dto.validity_days.to_string(), false);
+                        this.tpl_san_input = make_input(window, cx, "", false);
+                        this.tpl_issue = Some(dto);
+                        this.status = format!("已加载模板 {label}");
+                    }
+                    Err(error) => this.status = format!("解析失败：{error}"),
+                },
+                Ok(None) => this.status = "模板不存在".to_owned(),
+                Err(error) => this.status = format!("读取失败：{error}"),
             },
-            Ok(None) => self.status = "模板不存在".to_owned(),
-            Err(error) => self.status = format!("读取失败：{error}"),
-        }
-        cx.notify();
+        );
     }
 
     fn do_apply_template(&mut self, window: &mut Window, cx: &mut Context<Self>, csr_only: bool) {
@@ -586,24 +756,28 @@ impl PkiAdminApp {
             custom_oid_values: oid_values,
         };
         let template = tpl.into_template();
-        match self
-            .admin
-            .apply_template(&template, &inputs.into_inputs(), csr_only)
-        {
-            Ok(result) => {
-                self.csr
-                    .update(cx, |state, cx| state.set_value(result.csr_pem, window, cx));
-                if let Some(issued) = &result.issued {
-                    self.selected = Some(issued.serial.clone());
-                    self.status = format!("已按模板签发：{}", issued.subject);
-                } else {
-                    self.status = "已按模板生成 CSR".to_owned();
+        let inputs = inputs.into_inputs();
+        self.spawn_admin_task(
+            cx,
+            window,
+            "按模板签发",
+            move |admin| admin.apply_template(&template, &inputs, csr_only),
+            |this, window, cx, result| match result {
+                Ok(ApplyResult {
+                    csr_pem, issued, ..
+                }) => {
+                    this.csr
+                        .update(cx, |state, cx| state.set_value(csr_pem, window, cx));
+                    if let Some(issued) = issued {
+                        this.selected = Some(issued.serial.clone());
+                        this.status = format!("已按模板签发：{}", issued.subject);
+                    } else {
+                        this.status = "已按模板生成 CSR".to_owned();
+                    }
                 }
-            }
-            Err(error) => self.status = format!("模板签发失败：{error}"),
-        }
-        self.refresh_state();
-        cx.notify();
+                Err(error) => this.status = format!("模板签发失败：{error}"),
+            },
+        );
     }
 
     fn selected_meta(&self) -> Option<&CertMetadata> {
@@ -935,16 +1109,12 @@ impl PkiAdminApp {
                             .text_sm()
                             .text_color(rgb(p.muted)),
                     )
-                    .child(
-                        Button::new("tpl-init")
-                            .label("初始化模板表")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_template_init(cx))),
-                    )
-                    .child(
-                        Button::new("tpl-refresh")
-                            .label("刷新列表")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_template_refresh(cx))),
-                    )
+                    .child(Button::new("tpl-init").label("初始化模板表").on_click(
+                        cx.listener(|this, _, window, cx| this.do_template_init(window, cx)),
+                    ))
+                    .child(Button::new("tpl-refresh").label("刷新列表").on_click(
+                        cx.listener(|this, _, window, cx| this.do_template_refresh(window, cx)),
+                    ))
                     .child(Button::new("tpl-new").label("＋ 新建模板").on_click(
                         cx.listener(|this, _, window, cx| this.do_template_new(window, cx)),
                     )),
@@ -1071,7 +1241,11 @@ impl PkiAdminApp {
                         Button::new("tpl-save")
                             .primary()
                             .label("保存到数据库")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_template_save(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.do_template_save(window, cx)
+                                }),
+                            ),
                     )
                     .child(Button::new("tpl-delete").label("删除当前模板").on_click(
                         cx.listener(|this, _, window, cx| this.do_template_delete(window, cx)),
@@ -1156,7 +1330,9 @@ impl PkiAdminApp {
                                 Button::new("ca-create")
                                     .primary()
                                     .label("生成 / 重建 CA")
-                                    .on_click(cx.listener(|this, _, _, cx| this.do_create_ca(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.do_create_ca(window, cx)
+                                    })),
                             ),
                     ),
             );
@@ -1338,11 +1514,9 @@ impl PkiAdminApp {
                     .items_center()
                     .child(Label::new("密钥算法").text_sm().text_color(rgb(p.muted)))
                     .child(algs)
-                    .child(
-                        Button::new("leaf-generate-key")
-                            .label("生成密钥")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_generate_key(cx))),
-                    )
+                    .child(Button::new("leaf-generate-key").label("生成密钥").on_click(
+                        cx.listener(|this, _, window, cx| this.do_generate_key(window, cx)),
+                    ))
                     .child(Label::new(key_text).text_sm().text_color(rgb(p.muted))),
             )
             .child(form_row(p, "leaf-dn", "主体 DN", Input::new(&self.leaf_dn)))
@@ -1426,7 +1600,7 @@ impl PkiAdminApp {
                         Button::new("leaf-issue")
                             .primary()
                             .label("签发证书")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_issue(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.do_issue(window, cx))),
                     ),
             )
             .child(Label::new("导出 P12（口令外部输入）").text_lg().font_bold())
@@ -1437,11 +1611,9 @@ impl PkiAdminApp {
                     .child(Input::new(&self.p12_password).w(px(160.)))
                     .child(Input::new(&self.p12_alias).w(px(110.)))
                     .child(Input::new(&self.p12_dir).w(px(150.)))
-                    .child(
-                        Button::new("p12-export")
-                            .label("导出 P12")
-                            .on_click(cx.listener(|this, _, _, cx| this.do_export_p12(cx))),
-                    ),
+                    .child(Button::new("p12-export").label("导出 P12").on_click(
+                        cx.listener(|this, _, window, cx| this.do_export_p12(window, cx)),
+                    )),
             );
 
         v_flex()
@@ -1493,9 +1665,9 @@ impl PkiAdminApp {
                             .child(
                                 Button::new("settings-init-db")
                                     .label("初始化模板表")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.do_template_init(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.do_template_init(window, cx)
+                                    })),
                             ),
                     )
                     .child(
