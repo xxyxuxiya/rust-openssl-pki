@@ -1,0 +1,16 @@
+[package]
+name = "pki-admin-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "rust-openssl-pki 管理端共享后端：状态、签发、模板与 P12"
+
+[dependencies]
+dirs = "7"
+dotenvy = "0.15.7"
+pki-core.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }

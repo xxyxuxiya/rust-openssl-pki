@@ -1,4 +1,6 @@
-//! 高层 PKI 操作封装：供 `pki-admin` 使用，**不暴露**底层 `rsa`/`p256` 类型。
+//! 高层 PKI 操作封装：供 `pki-admin` 使用，**不暴露**底层 OpenSSL 类型。
+
+use openssl::pkey::{Id, PKey, Private};
 
 use crate::utils::x509::{self, LeafOptions};
 use crate::utils::{keys, p12, pem};
@@ -35,13 +37,11 @@ impl KeyAlgorithm {
     }
 }
 
-/// 本地持有的私钥（封装 RSA / EC）。
-// RSA 私钥较大，但 LocalKey 实例极少、生命周期短，Box 化收益有限。
-#[allow(clippy::large_enum_variant)]
+/// 本地持有的私钥（OpenSSL `PKey<Private>`）。
 #[derive(Clone)]
 pub enum LocalKey {
-    Rsa(rsa::PrivateKey),
-    Ec(p256::SecretKey),
+    Rsa(PKey<Private>),
+    Ec(PKey<Private>),
 }
 
 impl LocalKey {
@@ -50,6 +50,12 @@ impl LocalKey {
         match self {
             Self::Rsa(_) => "RSA",
             Self::Ec(_) => "EC",
+        }
+    }
+
+    fn pkey(&self) -> &PKey<Private> {
+        match self {
+            Self::Rsa(key) | Self::Ec(key) => key,
         }
     }
 }
@@ -68,20 +74,25 @@ pub fn generate_key(alg: KeyAlgorithm) -> Result<LocalKey, String> {
 
 /// 私钥导出为 PKCS#8 PEM。
 pub fn key_to_pem(key: &LocalKey) -> Result<String, String> {
-    match key {
-        LocalKey::Rsa(k) => keys::rsa_private_to_pem(k).map_err(|e| e.to_string()),
-        LocalKey::Ec(k) => keys::ec_p256_to_pem(k).map_err(|e| e.to_string()),
-    }
+    key.pkey()
+        .private_key_to_pem_pkcs8()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|e| e.to_string())
+}
+
+/// 私钥对应公钥的 DER（SPKI），用于与 CSR 公钥比对。
+pub fn public_key_der(key: &LocalKey) -> Result<Vec<u8>, String> {
+    key.pkey().public_key_to_der().map_err(|e| e.to_string())
 }
 
 /// 私钥从 PKCS#8 PEM 导入（自动识别 RSA / EC）。
 pub fn key_from_pem(pem_text: &str) -> Result<LocalKey, String> {
-    if let Ok(k) = keys::rsa_private_from_pem(pem_text) {
-        return Ok(LocalKey::Rsa(k));
+    let key = PKey::private_key_from_pem(pem_text.as_bytes()).map_err(|e| e.to_string())?;
+    match key.id() {
+        Id::RSA => Ok(LocalKey::Rsa(key)),
+        Id::EC => Ok(LocalKey::Ec(key)),
+        other => Err(format!("不支持的密钥算法：{other:?}")),
     }
-    keys::ec_p256_from_pem(pem_text)
-        .map(LocalKey::Ec)
-        .map_err(|e| e.to_string())
 }
 
 /// 用给定私钥生成自签 CA 证书。
@@ -91,14 +102,7 @@ pub fn self_signed(
     days: u64,
     path_len: Option<u8>,
 ) -> Result<String, String> {
-    match key {
-        LocalKey::Rsa(k) => {
-            x509::self_signed_ca_rsa(k, dn, days, path_len).map_err(|e| e.to_string())
-        }
-        LocalKey::Ec(k) => {
-            x509::self_signed_ca_ec(k, dn, days, path_len).map_err(|e| e.to_string())
-        }
-    }
+    x509::self_signed_ca(key.pkey(), dn, days, path_len).map_err(|e| e.to_string())
 }
 
 /// 创建自签 CA，返回（私钥, 证书 PEM）。
@@ -115,10 +119,7 @@ pub fn create_self_signed_ca(
 
 /// 生成 CSR。
 pub fn create_csr(key: &LocalKey, dn: &str) -> Result<String, String> {
-    match key {
-        LocalKey::Rsa(k) => x509::generate_csr_rsa(k, dn).map_err(|e| e.to_string()),
-        LocalKey::Ec(k) => x509::generate_csr_ec(k, dn).map_err(|e| e.to_string()),
-    }
+    x509::generate_csr(key.pkey(), dn).map_err(|e| e.to_string())
 }
 
 /// 用 CA 私钥为 CSR 签发叶子证书。
@@ -129,12 +130,8 @@ pub fn issue(
     days: u64,
     options: &LeafOptions,
 ) -> Result<String, String> {
-    match ca_key {
-        LocalKey::Rsa(k) => x509::issue_from_csr_rsa_with(k, ca_dn, csr_pem, days, options)
-            .map_err(|e| e.to_string()),
-        LocalKey::Ec(k) => x509::issue_from_csr_ec_with(k, ca_dn, csr_pem, days, options)
-            .map_err(|e| e.to_string()),
-    }
+    x509::issue_from_csr_with(ca_key.pkey(), ca_dn, csr_pem, days, options)
+        .map_err(|e| e.to_string())
 }
 
 /// 导出 PKCS#12（DER 字节），口令由调用方外部传入。
@@ -145,8 +142,7 @@ pub fn export_p12(
     password: &str,
     alias: &str,
 ) -> Result<Vec<u8>, String> {
-    let key_pem = key_to_pem(key)?;
-    p12::build_p12_openssl(&key_pem, cert_pem, ca_pems, password, alias).map_err(|e| e.to_string())
+    p12::build_p12(key.pkey(), cert_pem, ca_pems, password, alias).map_err(|e| e.to_string())
 }
 
 /// 解析证书元数据。

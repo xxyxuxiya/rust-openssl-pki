@@ -1,41 +1,74 @@
-//! 模板数据库访问（pki-admin 直连 PostgreSQL）。
+//! 模板数据库访问（SQLite）。
 //!
-//! 通过 `.env` 的 `DATABASE_URL` 建延迟连接池；模板以 **ASN.1 结构文本**
-//! 存入 `certificate_template.asn1`（由 pki-core 的 template 模块编解码）。
+//! 持有独立 tokio runtime，向 Tauri / GPUI 暴露阻塞方法；
+//! Tauri 侧用 `spawn_blocking` 包装，GPUI 侧直接调用。
 
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
+use tokio::runtime::Runtime;
+
+const APP_DIR_NAME: &str = "rust-openssl-pki";
+
+/// 默认数据库路径：用户数据目录下的 `pki.db`。
+///
+/// Windows: `%APPDATA%\rust-openssl-pki\pki.db`
+/// Linux: `$XDG_DATA_HOME/rust-openssl-pki/pki.db`（或 `~/.local/share/...`）
+/// macOS: `~/Library/Application Support/rust-openssl-pki/pki.db`
+pub fn default_db_path() -> Result<PathBuf, String> {
+    let base = dirs::data_dir().ok_or_else(|| "无法确定用户数据目录".to_owned())?;
+    let dir = base.join(APP_DIR_NAME);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
+    Ok(dir.join("pki.db"))
+}
+
+fn build_options() -> Result<SqliteConnectOptions, String> {
+    let options = match std::env::var("DATABASE_URL") {
+        Ok(url) => {
+            SqliteConnectOptions::from_str(&url).map_err(|e| format!("DATABASE_URL 无效：{e}"))?
+        }
+        Err(_) => SqliteConnectOptions::new().filename(default_db_path()?),
+    };
+    Ok(options
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5)))
+}
 
 /// 模板数据库（持有 tokio runtime + 连接池）。
 pub struct TemplateDb {
-    rt: tokio::runtime::Runtime,
-    pool: Option<PgPool>,
+    rt: Runtime,
+    pool: Option<SqlitePool>,
     /// 连接配置错误（为空表示已配置）。
     pub error: Option<String>,
 }
 
 impl TemplateDb {
-    /// 读取 `.env` 的 `DATABASE_URL`，创建延迟连接池（不阻塞启动）。
+    /// 读取 `.env` 的 `DATABASE_URL`；未设置时使用用户数据目录下的 `pki.db`。
     pub fn connect() -> Self {
         let _ = dotenvy::dotenv();
-        let rt = tokio::runtime::Runtime::new().expect("创建 tokio runtime 失败");
+        let rt = Runtime::new().expect("创建 tokio runtime 失败");
 
-        // `connect_lazy` 内部需要 Tokio 上下文，故在 guard 作用域内创建。
         let (pool, error) = {
             let _guard = rt.enter();
-            match std::env::var("DATABASE_URL") {
-                Ok(url) => match PgPoolOptions::new().max_connections(2).connect_lazy(&url) {
-                    Ok(pool) => (Some(pool), None),
-                    Err(e) => (None, Some(format!("DATABASE_URL 无效：{e}"))),
-                },
-                Err(_) => (None, Some("未设置 DATABASE_URL（.env）".to_owned())),
+            match build_options() {
+                Ok(options) => {
+                    let pool = SqlitePoolOptions::new()
+                        .max_connections(2)
+                        .connect_lazy_with(options);
+                    (Some(pool), None)
+                }
+                Err(e) => (None, Some(e)),
             }
         };
 
         Self { rt, pool, error }
     }
 
-    fn pool(&self) -> Result<&PgPool, String> {
+    fn pool(&self) -> Result<&SqlitePool, String> {
         self.pool.as_ref().ok_or_else(|| {
             self.error
                 .clone()
@@ -50,12 +83,12 @@ impl TemplateDb {
             .block_on(async {
                 sqlx::query(
                     "CREATE TABLE IF NOT EXISTS certificate_template (\
-                     id BIGSERIAL PRIMARY KEY, \
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
                      name TEXT NOT NULL UNIQUE, \
                      asn1 TEXT NOT NULL, \
                      description TEXT, \
-                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
                 )
                 .execute(pool)
                 .await
@@ -84,8 +117,8 @@ impl TemplateDb {
         self.rt
             .block_on(async {
                 sqlx::query(
-                    "INSERT INTO certificate_template (name, asn1) VALUES ($1, $2) \
-                     ON CONFLICT (name) DO UPDATE SET asn1 = EXCLUDED.asn1, updated_at = now()",
+                    "INSERT INTO certificate_template (name, asn1) VALUES (?, ?) \
+                     ON CONFLICT (name) DO UPDATE SET asn1 = excluded.asn1, updated_at = CURRENT_TIMESTAMP",
                 )
                 .bind(name)
                 .bind(asn1)
@@ -102,7 +135,7 @@ impl TemplateDb {
         self.rt
             .block_on(async {
                 sqlx::query_scalar::<_, String>(
-                    "SELECT asn1 FROM certificate_template WHERE name = $1",
+                    "SELECT asn1 FROM certificate_template WHERE name = ?",
                 )
                 .bind(name)
                 .fetch_optional(pool)
@@ -116,7 +149,7 @@ impl TemplateDb {
         let pool = self.pool()?;
         self.rt
             .block_on(async {
-                sqlx::query("DELETE FROM certificate_template WHERE name = $1")
+                sqlx::query("DELETE FROM certificate_template WHERE name = ?")
                     .bind(name)
                     .execute(pool)
                     .await

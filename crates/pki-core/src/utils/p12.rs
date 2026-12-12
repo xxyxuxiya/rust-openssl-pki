@@ -1,8 +1,11 @@
-//! PKCS#12（P12）打包（纯 Rust，基于 `p12` crate）。
+//! PKCS#12（P12）打包（OpenSSL 后端）。
 //!
 //! 口令由调用方（管理端界面）外部输入，不在此持久化。
 
-use crate::utils::pem;
+use openssl::pkcs12::Pkcs12;
+use openssl::pkey::{PKey, Private};
+use openssl::stack::Stack;
+use openssl::x509::X509;
 
 /// P12 操作错误。
 #[derive(Debug, thiserror::Error)]
@@ -11,10 +14,37 @@ pub enum P12Error {
     KeyEncoding(String),
     #[error("证书 PEM 解析失败：{0}")]
     CertPem(String),
-    #[error("P12 打包失败（参数或加密错误）")]
-    Build,
-    #[error("OpenSSL 调用失败：{0}")]
-    OpenSsl(String),
+    #[error("P12 打包失败：{0}")]
+    Build(String),
+}
+
+/// 由私钥、叶子证书与可选 CA 链打包 P12，返回 DER 字节。
+pub fn build_p12(
+    key: &PKey<Private>,
+    cert_pem: &str,
+    ca_pems: &[String],
+    password: &str,
+    alias: &str,
+) -> Result<Vec<u8>, P12Error> {
+    let cert = X509::from_pem(cert_pem.as_bytes()).map_err(|e| P12Error::CertPem(e.to_string()))?;
+
+    let mut ca_stack = Stack::new().map_err(|e| P12Error::Build(e.to_string()))?;
+    for ca in ca_pems {
+        let parsed = X509::from_pem(ca.as_bytes()).map_err(|e| P12Error::CertPem(e.to_string()))?;
+        ca_stack
+            .push(parsed)
+            .map_err(|e| P12Error::Build(e.to_string()))?;
+    }
+
+    let mut builder = Pkcs12::builder();
+    builder.name(alias).pkey(key).cert(&cert);
+    if !ca_pems.is_empty() {
+        builder.ca(ca_stack);
+    }
+    let pfx = builder
+        .build2(password)
+        .map_err(|e| P12Error::Build(e.to_string()))?;
+    pfx.to_der().map_err(|e| P12Error::Build(e.to_string()))
 }
 
 /// 由 PKCS#8 私钥 DER 打包 P12（RSA / EC 通用），返回 DER 字节。
@@ -25,133 +55,26 @@ pub fn build_p12_from_pkcs8(
     password: &str,
     alias: &str,
 ) -> Result<Vec<u8>, P12Error> {
-    let cert = pem::decode(cert_pem).map_err(|e| P12Error::CertPem(e.to_string()))?;
-
-    let mut ca_ders: Vec<Vec<u8>> = Vec::new();
-    for ca in ca_pems {
-        let parsed = pem::decode(ca).map_err(|e| P12Error::CertPem(e.to_string()))?;
-        ca_ders.push(parsed.contents().to_vec());
-    }
-    let ca_refs: Vec<&[u8]> = ca_ders.iter().map(Vec::as_slice).collect();
-
-    let pfx = if ca_refs.is_empty() {
-        ::p12::PFX::new(cert.contents(), pkcs8_der, None, password, alias)
-    } else {
-        ::p12::PFX::new_with_cas(cert.contents(), pkcs8_der, &ca_refs, password, alias)
-    }
-    .ok_or(P12Error::Build)?;
-
-    Ok(pfx.to_der())
+    let key =
+        PKey::private_key_from_der(pkcs8_der).map_err(|e| P12Error::KeyEncoding(e.to_string()))?;
+    build_p12(&key, cert_pem, ca_pems, password, alias)
 }
 
 /// 打包 P12（RSA 私钥），返回 DER 字节。
 pub fn build_p12_rsa(
-    key: &rsa::PrivateKey,
+    key: &PKey<Private>,
     cert_pem: &str,
     ca_pems: &[String],
     password: &str,
     alias: &str,
 ) -> Result<Vec<u8>, P12Error> {
-    use rsa::pkcs8::EncodePrivateKey;
-
-    let key_der = key
-        .to_pkcs8_der()
-        .map_err(|e| P12Error::KeyEncoding(e.to_string()))?;
-    build_p12_from_pkcs8(key_der.as_bytes(), cert_pem, ca_pems, password, alias)
-}
-
-/// 用系统 OpenSSL 打包 P12（AES-256-CBC + PBKDF2 + SHA-256 MAC），返回 DER 字节。
-///
-/// 需要 PATH 中可用 `openssl`（>= 1.1.1）。这是导出 P12 的**推荐路径**：
-/// 生成的 P12 可被 OpenSSL 3/4、Java、macOS Keychain 等现代工具直接导入。
-pub fn build_p12_openssl(
-    key_pem: &str,
-    cert_pem: &str,
-    ca_pems: &[String],
-    password: &str,
-    alias: &str,
-) -> Result<Vec<u8>, P12Error> {
-    use std::process::Command;
-
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = {
-        let name = format!("pki-p12-{}-{}", std::process::id(), stamp);
-        let candidates = [
-            std::env::temp_dir().join(&name),
-            std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(format!(".{name}")),
-        ];
-        let mut chosen = None;
-        for candidate in candidates {
-            if std::fs::create_dir_all(&candidate).is_ok() {
-                chosen = Some(candidate);
-                break;
-            }
-        }
-        chosen.ok_or_else(|| P12Error::OpenSsl("无法创建临时目录".to_owned()))?
-    };
-
-    let key_path = base.join("key.pem");
-    let cert_path = base.join("cert.pem");
-    let ca_path = base.join("ca.pem");
-    let out_path = base.join("out.p12");
-    let pw_path = base.join("pw.txt");
-
-    let result = (|| -> Result<(), P12Error> {
-        std::fs::write(&key_path, key_pem)
-            .map_err(|e| P12Error::OpenSsl(format!("写入私钥失败：{e}")))?;
-        std::fs::write(&cert_path, cert_pem)
-            .map_err(|e| P12Error::OpenSsl(format!("写入证书失败：{e}")))?;
-        std::fs::write(&pw_path, password)
-            .map_err(|e| P12Error::OpenSsl(format!("写入口令失败：{e}")))?;
-
-        let mut cmd = Command::new("openssl");
-        cmd.args(["pkcs12", "-export"]).arg("-inkey").arg(&key_path);
-        cmd.arg("-in").arg(&cert_path);
-        if !ca_pems.is_empty() {
-            std::fs::write(&ca_path, ca_pems.join("\n"))
-                .map_err(|e| P12Error::OpenSsl(format!("写入 CA 链失败：{e}")))?;
-            cmd.arg("-certfile").arg(&ca_path);
-        }
-        cmd.arg("-out")
-            .arg(&out_path)
-            .arg("-name")
-            .arg(alias)
-            .arg("-passout")
-            .arg(format!("file:{}", pw_path.display()))
-            .arg("-keypbe")
-            .arg("AES-256-CBC")
-            .arg("-certpbe")
-            .arg("AES-256-CBC")
-            .arg("-macalg")
-            .arg("sha256");
-
-        let output = cmd
-            .output()
-            .map_err(|e| P12Error::OpenSsl(format!("无法执行 openssl：{e}")))?;
-        if !output.status.success() {
-            return Err(P12Error::OpenSsl(format!(
-                "openssl pkcs12 失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(())
-    })();
-
-    let der = result.and_then(|_| {
-        std::fs::read(&out_path).map_err(|e| P12Error::OpenSsl(format!("读取 P12 失败：{e}")))
-    });
-    let _ = std::fs::remove_dir_all(&base);
-    der
+    build_p12(key, cert_pem, ca_pems, password, alias)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::pkcs12::Pkcs12;
 
     #[test]
     fn build_p12_rsa_roundtrip() {
@@ -161,7 +84,10 @@ mod tests {
                 .unwrap();
         let der = build_p12_rsa(&key, &cert_pem, &[], "changeit", "p12").unwrap();
         assert!(!der.is_empty());
-        assert!(::p12::PFX::parse(&der).is_ok());
+
+        let parsed = Pkcs12::from_der(&der).unwrap().parse2("changeit").unwrap();
+        assert!(parsed.cert.is_some());
+        assert!(parsed.pkey.is_some());
     }
 
     #[test]
@@ -169,8 +95,7 @@ mod tests {
         let key = crate::utils::keys::generate_rsa(2048).unwrap();
         let cert = crate::utils::x509::self_signed_ca_rsa(&key, "CN=OSS,O=Demo,C=CN", 30, Some(0))
             .unwrap();
-        let key_pem = crate::utils::keys::rsa_private_to_pem(&key).unwrap();
-        let der = build_p12_openssl(&key_pem, &cert, &[], "changeit", "p12").unwrap();
+        let der = build_p12(&key, &cert, &[], "changeit", "p12").unwrap();
         assert!(!der.is_empty());
 
         let path = {
@@ -207,15 +132,14 @@ mod tests {
 
     #[test]
     fn build_p12_ec_roundtrip() {
-        use p256::pkcs8::EncodePrivateKey;
         let key = crate::utils::keys::generate_ec_p256().unwrap();
         let cert_pem =
             crate::utils::x509::self_signed_ca_ec(&key, "CN=P12 EC,O=Demo,C=CN", 30, Some(0))
                 .unwrap();
-        let key_der = key.to_pkcs8_der().unwrap();
-        let der =
-            build_p12_from_pkcs8(key_der.as_bytes(), &cert_pem, &[], "changeit", "p12").unwrap();
+        let der = build_p12(&key, &cert_pem, &[], "changeit", "p12").unwrap();
         assert!(!der.is_empty());
-        assert!(::p12::PFX::parse(&der).is_ok());
+
+        let parsed = Pkcs12::from_der(&der).unwrap().parse2("changeit").unwrap();
+        assert!(parsed.pkey.is_some());
     }
 }

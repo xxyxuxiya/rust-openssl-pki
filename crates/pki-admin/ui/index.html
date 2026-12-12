@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>rust-openssl-pki 管理后台</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="dark">
+  <div id="app">
+    <header id="toolbar">
+      <div class="brand">rust-openssl-pki 管理后台</div>
+      <div class="toolbar-actions">
+        <button data-action="new-template">＋ 新建模板</button>
+        <button data-action="new-ca">＋ 新建 CA</button>
+        <button data-action="new-issue">＋ 签发证书</button>
+      </div>
+      <div class="toolbar-right">
+        <button data-action="toggle-details" id="details-toggle">隐藏详情</button>
+        <button data-action="toggle-theme" id="theme-toggle">☀ 浅色</button>
+      </div>
+    </header>
+    <nav id="tabbar"></nav>
+    <div id="workspace">
+      <aside id="sidebar"></aside>
+      <main id="content"></main>
+      <aside id="details"></aside>
+    </div>
+    <footer id="statusbar"></footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

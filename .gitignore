@@ -3,6 +3,9 @@
 **/*.rs.bk
 *.pdb
 
+# Tauri 生成的权限 schema
+/crates/pki-admin/gen/
+
 # IDE / 编辑器
 .idea/
 *.iml
@@ -13,6 +16,9 @@
 # 智能体配置（本地保留，不上传远程）
 /.agents/
 
+# 本机构建配置（含本机 OpenSSL 路径）
+/.cargo/
+
 # 系统文件
 .DS_Store
 Thumbs.db
@@ -20,6 +26,11 @@ Thumbs.db
 # 运行时数据 / 日志
 *.log
 /data/
+
+# SQLite 数据库文件
+*.db
+*.db-shm
+*.db-wal
 
 # 环境变量 / 敏感配置（切勿提交）
 .env
