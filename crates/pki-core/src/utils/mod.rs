@@ -6,5 +6,7 @@ pub mod aead;
 pub mod digest;
 pub mod kdf;
 pub mod keys;
+pub mod p12;
 pub mod pem;
 pub mod serial;
+pub mod x509;

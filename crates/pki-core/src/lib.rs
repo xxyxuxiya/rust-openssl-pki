@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod pki;
+pub mod template;
 pub mod utils;
 
 /// 应用名称（对外展示用）。
