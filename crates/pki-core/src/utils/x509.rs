@@ -136,7 +136,7 @@ impl BuilderProfile for SimpleProfile {
     fn build_extensions(
         &self,
         spk: SubjectPublicKeyInfoRef<'_>,
-        _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+        issuer_spk: SubjectPublicKeyInfoRef<'_>,
         _tbs: &TbsCertificate,
     ) -> BuilderResult<Vec<Extension>> {
         let mut exts: Vec<Extension> = Vec::new();
@@ -154,7 +154,7 @@ impl BuilderProfile for SimpleProfile {
         exts.push(ski.to_extension(subject, &exts)?);
 
         let aki = AuthorityKeyIdentifier {
-            key_identifier: Some(ski.0.clone()),
+            key_identifier: Some(SubjectKeyIdentifier::try_from(issuer_spk)?.0),
             ..Default::default()
         };
         exts.push(aki.to_extension(subject, &exts)?);
@@ -187,7 +187,18 @@ impl BuilderProfile for SimpleProfile {
             exts.push(SubjectAltName(names).to_extension(subject, &exts)?);
         }
 
+        const STANDARD_EXT_OIDS: [&str; 6] = [
+            "2.5.29.19", // BasicConstraints
+            "2.5.29.14", // SubjectKeyIdentifier
+            "2.5.29.35", // AuthorityKeyIdentifier
+            "2.5.29.15", // KeyUsage
+            "2.5.29.37", // ExtendedKeyUsage
+            "2.5.29.17", // SubjectAltName
+        ];
         for custom in &self.options.custom_extensions {
+            if STANDARD_EXT_OIDS.contains(&custom.oid.to_string().as_str()) {
+                continue;
+            }
             exts.push(Extension {
                 extn_id: custom.oid,
                 critical: custom.critical,
@@ -212,7 +223,9 @@ pub fn validity_from_days(days: u64) -> Result<Validity, X509Error> {
 
 /// 生成一个非零随机序列号。
 fn random_serial() -> SerialNumber {
-    SerialNumber::from((rand::random::<u64>() >> 1) | 1)
+    // 17 字节（136 位）随机序列号，满足 PKI 对高熵、低碰撞的要求
+    let mut rng = rand::rng();
+    SerialNumber::generate(&mut rng)
 }
 
 /// 生成自签 CA 证书（RSA + PKCS#1 v1.5 + SHA-256），返回 PEM。
@@ -347,12 +360,83 @@ pub fn generate_csr_rsa(key: &rsa::PrivateKey, dn: &str) -> Result<String, X509E
         .map_err(|e| X509Error::Encode(e.to_string()))
 }
 
+/// 验证 CSR 自签名（RFC 2986）。
+///
+/// 支持 RSA PKCS#1 v1.5（SHA-256/384/512）与 ECDSA（SHA-256）；其他算法拒绝。
+fn verify_csr_signature(req: &x509_cert::request::CertReq) -> Result<(), X509Error> {
+    use x509_cert::der::Encode;
+
+    let info_der = req
+        .info
+        .to_der()
+        .map_err(|e| X509Error::Parse(format!("CSR 信息编码失败：{e}")))?;
+    let sig_bytes = req
+        .signature
+        .as_bytes()
+        .ok_or_else(|| X509Error::Parse("CSR 签名不是整字节".to_owned()))?;
+    let spki_der = req
+        .info
+        .public_key
+        .to_der()
+        .map_err(|e| X509Error::Parse(format!("CSR 公钥编码失败：{e}")))?;
+    let oid = req.algorithm.oid.to_string();
+
+    match oid.as_str() {
+        // RSA PKCS#1 v1.5（SHA-256 / SHA-384 / SHA-512）
+        "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13" => {
+            use rsa::pkcs8::DecodePublicKey;
+            use rsa::signature::Verifier;
+            let pub_key = rsa::PublicKey::from_public_key_der(&spki_der)
+                .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
+            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
+                .map_err(|_| X509Error::Parse("CSR 签名格式非法".to_owned()))?;
+            let ok = match oid.as_str() {
+                "1.2.840.113549.1.1.11" => {
+                    rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(pub_key)
+                        .verify(&info_der, &sig)
+                        .is_ok()
+                }
+                "1.2.840.113549.1.1.12" => {
+                    rsa::pkcs1v15::VerifyingKey::<sha2::Sha384>::new(pub_key)
+                        .verify(&info_der, &sig)
+                        .is_ok()
+                }
+                _ => rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(pub_key)
+                    .verify(&info_der, &sig)
+                    .is_ok(),
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(X509Error::Parse("CSR 签名验证失败".to_owned()))
+            }
+        }
+        // ECDSA SHA-256（P-256）
+        "1.2.840.10045.4.3.2" => {
+            use p256::ecdsa::signature::Verifier;
+            use p256::pkcs8::DecodePublicKey;
+            let pub_key = p256::PublicKey::from_public_key_der(&spki_der)
+                .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
+            let vk = p256::ecdsa::VerifyingKey::from(pub_key);
+            let sig = ecdsa::der::Signature::<p256::NistP256>::try_from(sig_bytes)
+                .map_err(|_| X509Error::Parse("CSR 签名格式非法".to_owned()))?;
+            if vk.verify(&info_der, &sig).is_ok() {
+                Ok(())
+            } else {
+                Err(X509Error::Parse("CSR 签名验证失败".to_owned()))
+            }
+        }
+        other => Err(X509Error::Parse(format!("不支持的 CSR 签名算法：{other}"))),
+    }
+}
+
 /// 解析 CSR PEM。
 pub fn parse_csr(csr_pem: &str) -> Result<CsrInfo, X509Error> {
     use x509_cert::der::{DecodePem, Encode};
     use x509_cert::request::CertReq;
 
     let req = CertReq::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
+    verify_csr_signature(&req)?;
     let spki_der = req
         .info
         .public_key
@@ -506,8 +590,8 @@ mod tests {
 
     #[test]
     fn issue_with_extensions() {
-        let ca_key = crate::utils::keys::generate_rsa(1024).unwrap();
-        let leaf_key = crate::utils::keys::generate_rsa(1024).unwrap();
+        let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();
         let csr = generate_csr_rsa(&leaf_key, "CN=api.example.com,O=Demo,C=CN").unwrap();
         let options = LeafOptions {
             key_usage: vec![
@@ -563,9 +647,61 @@ mod tests {
     }
 
     #[test]
+    fn leaf_aki_equals_ca_ski() {
+        use x509_parser::extensions::ParsedExtension;
+        let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let ca_pem = self_signed_ca_rsa(&ca_key, "CN=Demo CA,O=Demo,C=CN", 30, Some(0)).unwrap();
+        let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let csr = generate_csr_rsa(&leaf_key, "CN=leaf.example.com,O=Demo,C=CN").unwrap();
+        let leaf_pem = issue_from_csr_rsa(&ca_key, "CN=Demo CA,O=Demo,C=CN", &csr, 30).unwrap();
+
+        let ca_der = crate::utils::pem::decode(&ca_pem).unwrap();
+        let (_, ca) = x509_parser::parse_x509_certificate(ca_der.contents()).unwrap();
+        let leaf_der = crate::utils::pem::decode(&leaf_pem).unwrap();
+        let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der.contents()).unwrap();
+
+        let ski_of = |cert: &x509_parser::certificate::X509Certificate<'_>| {
+            cert.extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::SubjectKeyIdentifier(k) => Some(k.0.to_vec()),
+                    _ => None,
+                })
+        };
+        let aki_of = |cert: &x509_parser::certificate::X509Certificate<'_>| {
+            cert.extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(a) => {
+                        a.key_identifier.as_ref().map(|k| k.0.to_vec())
+                    }
+                    _ => None,
+                })
+        };
+
+        let ca_ski = ski_of(&ca).expect("CA 应有 SKI");
+        let leaf_ski = ski_of(&leaf).expect("leaf 应有 SKI");
+        let leaf_aki = aki_of(&leaf).expect("leaf 应有 AKI");
+        assert_eq!(leaf_aki, ca_ski, "叶子 AKI 必须等于 CA 的 SKI");
+        assert_ne!(leaf_aki, leaf_ski, "叶子 AKI 不应等于自身 SKI");
+    }
+
+    #[test]
+    fn tampered_csr_rejected() {
+        let key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let csr = generate_csr_rsa(&key, "CN=tamper.example.com,O=Demo,C=CN").unwrap();
+        let pem = crate::utils::pem::decode(&csr).unwrap();
+        let mut der = pem.contents().to_vec();
+        let n = der.len();
+        der[n - 5] ^= 0x01; // 翻转签名尾部一个字节
+        let bad = crate::utils::pem::encode("CERTIFICATE REQUEST", &der);
+        assert!(parse_csr(&bad).is_err(), "篡改后的 CSR 应被拒绝");
+    }
+
+    #[test]
     fn csr_issue_roundtrip() {
-        let ca_key = crate::utils::keys::generate_rsa(1024).unwrap();
-        let leaf_key = crate::utils::keys::generate_rsa(1024).unwrap();
+        let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();
 
         let csr = generate_csr_rsa(&leaf_key, "CN=server.example.com,O=Demo,C=CN").unwrap();
         assert!(csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
@@ -583,7 +719,7 @@ mod tests {
 
     #[test]
     fn parse_metadata_of_self_signed() {
-        let key = crate::utils::keys::generate_rsa(1024).unwrap();
+        let key = crate::utils::keys::generate_rsa(2048).unwrap();
         let pem = self_signed_ca_rsa(&key, "CN=Meta CA,O=Demo,OU=PKI,C=CN", 30, Some(1)).unwrap();
         let der = crate::utils::pem::decode(&pem).unwrap();
         let meta = parse_cert_metadata(der.contents()).unwrap();
@@ -598,7 +734,7 @@ mod tests {
 
     #[test]
     fn self_signed_ca_roundtrip() {
-        let key = crate::utils::keys::generate_rsa(1024).unwrap();
+        let key = crate::utils::keys::generate_rsa(2048).unwrap();
         let pem = self_signed_ca_rsa(&key, "CN=Test Root CA,O=Demo,C=CN", 365, Some(0)).unwrap();
         assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
         assert!(pem.contains("-----END CERTIFICATE-----"));

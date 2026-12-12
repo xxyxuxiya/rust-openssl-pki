@@ -514,6 +514,25 @@ impl<'a> TextParser<'a> {
     }
 }
 
+/// 将文本编码为 DER 的 UTF8String（自定义扩展值必须是合法 DER）。
+fn der_utf8(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut out = vec![0x0C];
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x100 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
 fn parse_key_usage(name: &str) -> Option<KeyUsageKind> {
     Some(match name {
         "DigitalSignature" => KeyUsageKind::DigitalSignature,
@@ -558,7 +577,16 @@ pub fn apply(t: &CertTemplate, inputs: &TemplateInputs) -> Result<AppliedTemplat
                 "DN 变量 {key} 不能为空"
             )));
         }
-        parts.push(format!("{}={}", key, value.trim()));
+        if value
+            .trim()
+            .chars()
+            .any(|c| matches!(c, ',' | '=' | '+' | '\\' | '<' | '>' | ';' | '"'))
+        {
+            return Err(TemplateError::InvalidInput(format!(
+                "DN 变量 {key} 含非法字符（, = + \\ < > ; \"）"
+            )));
+        }
+        parts.push(format!("{key}={}", value.trim()));
     }
     let dn = parts.join(",");
 
@@ -586,7 +614,9 @@ pub fn apply(t: &CertTemplate, inputs: &TemplateInputs) -> Result<AppliedTemplat
     let mut custom_extensions = Vec::new();
     for def in &t.custom_oids {
         let value = if def.variable {
-            var_iter.next().cloned().unwrap_or_default()
+            var_iter.next().cloned().ok_or_else(|| {
+                TemplateError::InvalidInput(format!("缺少自定义 OID {} 的输入值", def.oid))
+            })?
         } else {
             def.value.clone()
         };
@@ -594,7 +624,7 @@ pub fn apply(t: &CertTemplate, inputs: &TemplateInputs) -> Result<AppliedTemplat
             .map_err(|_| TemplateError::InvalidOid(def.oid.clone()))?;
         custom_extensions.push(CustomExtension {
             oid,
-            value: value.into_bytes(),
+            value: der_utf8(&value),
             critical: def.critical,
         });
     }
@@ -695,14 +725,24 @@ mod tests {
             .san_dns
             .contains(&"srv.example.com".to_owned()));
         assert_eq!(applied.options.custom_extensions.len(), 2);
-        assert_eq!(
-            applied.options.custom_extensions[0].value,
-            b"fixed-value".to_vec()
-        );
-        assert_eq!(
-            applied.options.custom_extensions[1].value,
-            b"var-value".to_vec()
-        );
+        let v0 = &applied.options.custom_extensions[0].value;
+        let v1 = &applied.options.custom_extensions[1].value;
+        assert_eq!(v0[0], 0x0C, "扩展值应为 DER UTF8String");
+        assert_eq!(std::str::from_utf8(&v0[2..]).unwrap(), "fixed-value");
+        assert_eq!(std::str::from_utf8(&v1[2..]).unwrap(), "var-value");
+    }
+
+    #[test]
+    fn apply_rejects_dn_injection() {
+        let t = sample();
+        let inputs = TemplateInputs {
+            dn_values: vec!["x,O=Evil Corp".to_owned(), "PKI".to_owned()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            apply(&t, &inputs),
+            Err(TemplateError::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -720,8 +760,8 @@ mod tests {
 
     #[test]
     fn issued_cert_contains_custom_oid() {
-        let ca_key = crate::utils::keys::generate_rsa(1024).unwrap();
-        let leaf_key = crate::utils::keys::generate_rsa(1024).unwrap();
+        let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();
         let csr = crate::utils::x509::generate_csr_rsa(&leaf_key, "CN=srv,O=Demo,C=CN").unwrap();
         let applied = apply(
             &sample(),
