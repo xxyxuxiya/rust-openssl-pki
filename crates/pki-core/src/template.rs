@@ -1,22 +1,14 @@
-//! 签发模板：固定值 / 外部变量 / 自定义 OID，ASN.1 编码持久化（PEM 包装便于入库）。
+//! 签发模板：固定值 / 外部变量 / 自定义 OID，ASN.1 结构文本持久化。
 
 use x509_cert::der::asn1::ObjectIdentifier;
 
-use crate::utils::pem;
 use crate::utils::x509::{CustomExtension, EkuKind, KeyUsageKind, LeafOptions};
-
-/// 模板 PEM 标签。
-pub const TEMPLATE_PEM_TAG: &str = "PKI CERTIFICATE TEMPLATE";
 
 /// 模板操作错误。
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateError {
     #[error("ASN.1 编解码失败：{0}")]
     Asn1(String),
-    #[error("PEM 解析失败：{0}")]
-    Pem(String),
-    #[error("ASN.1 十六进制解析失败：{0}")]
-    Hex(String),
     #[error("自定义 OID 非法：{0}")]
     InvalidOid(String),
     #[error("模板变量缺失或无效：{0}")]
@@ -200,31 +192,6 @@ pub fn from_der(der: &[u8]) -> Result<CertTemplate, TemplateError> {
         })
     })
     .map_err(|e| TemplateError::Asn1(e.to_string()))
-}
-
-/// 编码为 PEM（可直接存入数据库文本列）。
-pub fn to_pem(t: &CertTemplate) -> String {
-    pem::encode(TEMPLATE_PEM_TAG, &to_der(t))
-}
-
-/// 从 PEM 解码。
-pub fn from_pem(text: &str) -> Result<CertTemplate, TemplateError> {
-    let parsed = pem::decode(text).map_err(|e| TemplateError::Pem(e.to_string()))?;
-    from_der(parsed.contents())
-}
-
-/// 编码为**纯 ASN.1（DER）十六进制字符串**。
-///
-/// 这是数据库存储的规范格式（不带 PEM 头/尾）。
-pub fn to_hex(t: &CertTemplate) -> String {
-    hex::encode_upper(to_der(t))
-}
-
-/// 从纯 ASN.1（DER）十六进制字符串解码（忽略空白/换行）。
-pub fn from_hex(text: &str) -> Result<CertTemplate, TemplateError> {
-    let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let der = hex::decode(&clean).map_err(|e| TemplateError::Hex(e.to_string()))?;
-    from_der(&der)
 }
 
 /// ASN.1 类型定义（静态，仅用于展示/存储文本）。
@@ -675,32 +642,12 @@ mod tests {
     }
 
     #[test]
-    fn hex_roundtrip() {
-        let t = sample();
-        let hex_text = to_hex(&t);
-        assert!(!hex_text.is_empty());
-        assert!(hex_text.chars().all(|c| c.is_ascii_hexdigit()));
-        // 允许带空白/换行
-        let parsed = from_hex(&format!("{}\n", hex_text)).unwrap();
-        assert_eq!(parsed, t);
-    }
-
-    #[test]
     fn asn1_text_roundtrip() {
         let t = sample();
         let text = to_asn1(&t);
         assert!(text.contains("CertTemplate ::= SEQUENCE"));
         assert!(text.contains("value CertTemplate ::="));
         let parsed = from_asn1(&text).unwrap();
-        assert_eq!(parsed, t);
-    }
-
-    #[test]
-    fn pem_roundtrip() {
-        let t = sample();
-        let text = to_pem(&t);
-        assert!(text.contains("-----BEGIN PKI CERTIFICATE TEMPLATE-----"));
-        let parsed = from_pem(&text).unwrap();
         assert_eq!(parsed, t);
     }
 

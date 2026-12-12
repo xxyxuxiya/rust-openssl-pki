@@ -12,6 +12,28 @@ use sqlx::SqlitePool;
 use tokio::runtime::Runtime;
 
 const APP_DIR_NAME: &str = "rust-openssl-pki";
+const SCHEMA_VERSION: i64 = 1;
+
+const CREATE_TEMPLATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS certificate_template (\
+     id INTEGER PRIMARY KEY AUTOINCREMENT, \
+     name TEXT NOT NULL UNIQUE, \
+     asn1 TEXT NOT NULL, \
+     description TEXT, \
+     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+
+/// 按 `PRAGMA user_version` 执行 schema 迁移。
+async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?;
+    if version < SCHEMA_VERSION {
+        sqlx::query(CREATE_TEMPLATE_TABLE).execute(pool).await?;
+        // 当前只有 v1；新增迁移时在此追加 `if version < N` 分支并更新常量。
+        sqlx::query("PRAGMA user_version = 1").execute(pool).await?;
+    }
+    Ok(())
+}
 
 /// 默认数据库路径：用户数据目录下的 `pki.db`。
 ///
@@ -76,25 +98,10 @@ impl TemplateDb {
         })
     }
 
-    /// 确保模板表存在。
+    /// 确保模板表存在，并按需执行 schema 迁移。
     pub fn ensure_table(&self) -> Result<(), String> {
         let pool = self.pool()?;
-        self.rt
-            .block_on(async {
-                sqlx::query(
-                    "CREATE TABLE IF NOT EXISTS certificate_template (\
-                     id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                     name TEXT NOT NULL UNIQUE, \
-                     asn1 TEXT NOT NULL, \
-                     description TEXT, \
-                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, \
-                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
-                )
-                .execute(pool)
-                .await
-            })
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.rt.block_on(migrate(pool)).map_err(|e| e.to_string())
     }
 
     /// 列出全部模板（名称, ASN.1）。
@@ -156,5 +163,71 @@ impl TemplateDb {
             })
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_pool() -> SqlitePool {
+        let options = SqliteConnectOptions::new().in_memory(true);
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn migrate_sets_user_version_and_is_idempotent() {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = memory_pool().await;
+
+            migrate(&pool).await.unwrap();
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+
+            migrate(&pool).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM certificate_template")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        });
+    }
+
+    #[test]
+    fn migrate_upgrades_legacy_database_without_losing_rows() {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = memory_pool().await;
+            sqlx::query(CREATE_TEMPLATE_TABLE)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO certificate_template (name, asn1) VALUES (?, ?)")
+                .bind("legacy")
+                .bind("{}")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            migrate(&pool).await.unwrap();
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let name: String = sqlx::query_scalar("SELECT name FROM certificate_template LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(name, "legacy");
+        });
     }
 }
