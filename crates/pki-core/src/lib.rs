@@ -3,8 +3,8 @@
 //! 这里存放被 REST API 服务（`pki-api`）与管理后台（`pki-admin`）
 //! 共同复用的 PKI 相关数据结构与业务逻辑。
 //!
-//! 当前为骨架占位实现，后续在此逐步落地证书 / 密钥等核心能力
-//! （计划基于 OpenSSL）。
+//! 密钥、签名、证书、CSR 与 P12 由 OpenSSL 提供；摘要 / KDF / AEAD
+//! 等对称工具保留纯 Rust 实现。
 
 use serde::{Deserialize, Serialize};
 

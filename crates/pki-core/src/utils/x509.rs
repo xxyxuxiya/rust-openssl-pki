@@ -1,30 +1,22 @@
-//! X.509 证书构建与解析（纯 Rust：`x509-cert` + `x509-parser`）。
+//! X.509 证书构建与解析。
 //!
-//! 当前提供最小可用闭环：自签 CA 证书生成与证书解析。
-//! 后续在此扩展：签发叶子证书、CSR 生成/解析、更多扩展（KeyUsage/EKU/SAN 等）。
+//! 密钥签名、证书构建、CSR 生成与验签全部基于 OpenSSL；证书元数据仍用
+//! `x509-parser` 只读解析，便于与生成侧做交叉验证。
 
 use std::net::IpAddr;
-use std::str::FromStr;
-use std::time::Duration;
 
-use flagset::FlagSet;
-use x509_cert::builder::{
-    profile::BuilderProfile, Builder, CertificateBuilder, Result as BuilderResult,
+use openssl::asn1::{Asn1Integer, Asn1Object, Asn1OctetString, Asn1Time};
+use openssl::bn::{BigNum, MsbOption};
+use openssl::error::ErrorStack;
+use openssl::hash::MessageDigest;
+use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private};
+use openssl::x509::extension::{
+    BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
-use x509_cert::certificate::TbsCertificate;
-use x509_cert::der::asn1::{Ia5String, ObjectIdentifier, OctetString};
-use x509_cert::der::pem::LineEnding;
-use x509_cert::der::EncodePem;
-use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{
-    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages,
-    SubjectAltName, SubjectKeyIdentifier,
-};
-use x509_cert::ext::{Extension, ToExtension};
-use x509_cert::name::Name;
-use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::{SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
-use x509_cert::time::Validity;
+use openssl::x509::{X509Builder, X509Extension, X509Name, X509NameRef, X509Req, X509ReqBuilder};
+use x509_cert::der::{Decode, Encode};
+
+use crate::utils::digest;
 
 /// 证书 / CSR 操作错误。
 #[derive(Debug, thiserror::Error)]
@@ -59,16 +51,16 @@ pub enum KeyUsageKind {
 }
 
 impl KeyUsageKind {
-    fn to_x509(self) -> KeyUsages {
+    fn apply(self, ku: &mut KeyUsage) {
         match self {
-            Self::DigitalSignature => KeyUsages::DigitalSignature,
-            Self::NonRepudiation => KeyUsages::NonRepudiation,
-            Self::KeyEncipherment => KeyUsages::KeyEncipherment,
-            Self::DataEncipherment => KeyUsages::DataEncipherment,
-            Self::KeyAgreement => KeyUsages::KeyAgreement,
-            Self::KeyCertSign => KeyUsages::KeyCertSign,
-            Self::CrlSign => KeyUsages::CRLSign,
-        }
+            Self::DigitalSignature => ku.digital_signature(),
+            Self::NonRepudiation => ku.non_repudiation(),
+            Self::KeyEncipherment => ku.key_encipherment(),
+            Self::DataEncipherment => ku.data_encipherment(),
+            Self::KeyAgreement => ku.key_agreement(),
+            Self::KeyCertSign => ku.key_cert_sign(),
+            Self::CrlSign => ku.crl_sign(),
+        };
     }
 }
 
@@ -84,22 +76,22 @@ pub enum EkuKind {
 }
 
 impl EkuKind {
-    fn oid(self) -> ObjectIdentifier {
-        ObjectIdentifier::new_unwrap(match self {
-            Self::ServerAuth => "1.3.6.1.5.5.7.3.1",
-            Self::ClientAuth => "1.3.6.1.5.5.7.3.2",
-            Self::CodeSigning => "1.3.6.1.5.5.7.3.3",
-            Self::EmailProtection => "1.3.6.1.5.5.7.3.4",
-            Self::TimeStamping => "1.3.6.1.5.5.7.3.8",
-            Self::OcspSigning => "1.3.6.1.5.5.7.3.9",
-        })
+    fn apply(self, eku: &mut ExtendedKeyUsage) {
+        match self {
+            Self::ServerAuth => eku.server_auth(),
+            Self::ClientAuth => eku.client_auth(),
+            Self::CodeSigning => eku.code_signing(),
+            Self::EmailProtection => eku.email_protection(),
+            Self::TimeStamping => eku.time_stamping(),
+            Self::OcspSigning => eku.other("OCSPSigning"),
+        };
     }
 }
 
 /// 自定义扩展（OID + 原始值字节 + 是否关键）。
 #[derive(Clone, Debug)]
 pub struct CustomExtension {
-    pub oid: ObjectIdentifier,
+    pub oid: x509_cert::der::asn1::ObjectIdentifier,
     pub value: Vec<u8>,
     pub critical: bool,
 }
@@ -115,157 +107,279 @@ pub struct LeafOptions {
     pub custom_extensions: Vec<CustomExtension>,
 }
 
-/// 自定义 profile：支持“颁发者 ≠ 主体”（签发）与“颁发者 = 主体”（自签）。
-struct SimpleProfile {
-    subject: Name,
-    issuer: Name,
-    ca: bool,
-    path_len: Option<u8>,
-    options: LeafOptions,
+fn build_error(e: ErrorStack) -> X509Error {
+    X509Error::Build(e.to_string())
 }
 
-impl BuilderProfile for SimpleProfile {
-    fn get_issuer(&self, _subject: &Name) -> Name {
-        self.issuer.clone()
-    }
-
-    fn get_subject(&self) -> Name {
-        self.subject.clone()
-    }
-
-    fn build_extensions(
-        &self,
-        spk: SubjectPublicKeyInfoRef<'_>,
-        issuer_spk: SubjectPublicKeyInfoRef<'_>,
-        _tbs: &TbsCertificate,
-    ) -> BuilderResult<Vec<Extension>> {
-        let mut exts: Vec<Extension> = Vec::new();
-        let subject = &self.subject;
-
-        exts.push(
-            BasicConstraints {
-                ca: self.ca,
-                path_len_constraint: self.path_len,
-            }
-            .to_extension(subject, &exts)?,
-        );
-
-        let ski = SubjectKeyIdentifier::try_from(spk)?;
-        exts.push(ski.to_extension(subject, &exts)?);
-
-        let aki = AuthorityKeyIdentifier {
-            key_identifier: Some(SubjectKeyIdentifier::try_from(issuer_spk)?.0),
-            ..Default::default()
-        };
-        exts.push(aki.to_extension(subject, &exts)?);
-
-        if !self.options.key_usage.is_empty() {
-            let mut flags: FlagSet<KeyUsages> = FlagSet::default();
-            for kind in &self.options.key_usage {
-                flags |= kind.to_x509();
-            }
-            exts.push(KeyUsage(flags).to_extension(subject, &exts)?);
-        }
-
-        if !self.options.eku.is_empty() {
-            let oids: Vec<ObjectIdentifier> = self.options.eku.iter().map(|e| e.oid()).collect();
-            exts.push(ExtendedKeyUsage(oids).to_extension(subject, &exts)?);
-        }
-
-        if !self.options.san_dns.is_empty() || !self.options.san_ips.is_empty() {
-            let mut names: Vec<GeneralName> = Vec::new();
-            for dns in &self.options.san_dns {
-                names.push(GeneralName::DnsName(Ia5String::new(dns.as_str())?));
-            }
-            for ip in &self.options.san_ips {
-                let octets = match ip {
-                    IpAddr::V4(v4) => v4.octets().to_vec(),
-                    IpAddr::V6(v6) => v6.octets().to_vec(),
-                };
-                names.push(GeneralName::IpAddress(OctetString::new(octets)?));
-            }
-            exts.push(SubjectAltName(names).to_extension(subject, &exts)?);
-        }
-
-        const STANDARD_EXT_OIDS: [&str; 6] = [
-            "2.5.29.19", // BasicConstraints
-            "2.5.29.14", // SubjectKeyIdentifier
-            "2.5.29.35", // AuthorityKeyIdentifier
-            "2.5.29.15", // KeyUsage
-            "2.5.29.37", // ExtendedKeyUsage
-            "2.5.29.17", // SubjectAltName
-        ];
-        for custom in &self.options.custom_extensions {
-            if STANDARD_EXT_OIDS.contains(&custom.oid.to_string().as_str()) {
-                continue;
-            }
-            exts.push(Extension {
-                extn_id: custom.oid,
-                critical: custom.critical,
-                extn_value: OctetString::new(custom.value.clone())?,
-            });
-        }
-
-        Ok(exts)
-    }
+fn pem_string(bytes: Vec<u8>) -> Result<String, X509Error> {
+    String::from_utf8(bytes).map_err(|e| X509Error::Encode(e.to_string()))
 }
 
-/// 解析 DN 字符串为 `Name`（如 `CN=Root CA,O=Demo,C=CN`）。
-pub fn name_from_dn(dn: &str) -> Result<Name, X509Error> {
-    Name::from_str(dn).map_err(|e| X509Error::InvalidDn(e.to_string()))
+/// 解析 DN 字符串为 `X509Name`（如 `CN=Root CA,O=Demo,C=CN`）。
+///
+/// DN 的 ASN.1 解析复用 `x509-cert`，以保持既有的转义与多值 RDN 语义。
+pub fn name_from_dn(dn: &str) -> Result<X509Name, X509Error> {
+    let name: x509_cert::name::Name = dn
+        .parse()
+        .map_err(|e: x509_cert::der::Error| X509Error::InvalidDn(e.to_string()))?;
+    let der = name
+        .to_der()
+        .map_err(|e| X509Error::InvalidDn(e.to_string()))?;
+    X509Name::from_der(&der).map_err(|e| X509Error::InvalidDn(e.to_string()))
 }
 
 /// 由天数构造有效期（从当前时刻起）。
-pub fn validity_from_days(days: u64) -> Result<Validity, X509Error> {
-    let secs = days.saturating_mul(86_400);
-    Validity::from_now(Duration::from_secs(secs)).map_err(|e| X509Error::Validity(e.to_string()))
+fn validity_from_days(days: u64) -> Result<(Asn1Time, Asn1Time), X509Error> {
+    let days = u32::try_from(days).unwrap_or(u32::MAX);
+    let not_before = Asn1Time::days_from_now(0).map_err(|e| X509Error::Validity(e.to_string()))?;
+    let not_after =
+        Asn1Time::days_from_now(days).map_err(|e| X509Error::Validity(e.to_string()))?;
+    Ok((not_before, not_after))
 }
 
-/// 生成一个非零随机序列号。
-fn random_serial() -> SerialNumber {
-    // 17 字节（136 位）随机序列号，满足 PKI 对高熵、低碰撞的要求
-    let mut rng = rand::rng();
-    SerialNumber::generate(&mut rng)
+/// 生成非零、正数、136 位随机序列号。
+fn random_serial() -> Result<Asn1Integer, X509Error> {
+    let mut bn = BigNum::new().map_err(build_error)?;
+    loop {
+        bn.rand(136, MsbOption::MAYBE_ZERO, false)
+            .map_err(build_error)?;
+        if bn.num_bits() > 0 {
+            break;
+        }
+    }
+    Asn1Integer::from_bn(&bn).map_err(build_error)
 }
 
-/// 生成自签 CA 证书（RSA + PKCS#1 v1.5 + SHA-256），返回 PEM。
+/// 计算 RFC 5280 的 key identifier：SHA-1(subjectPublicKey BIT STRING contents)。
+fn key_id<T>(key: &PKeyRef<T>) -> Result<[u8; 20], X509Error>
+where
+    T: HasPublic,
+{
+    let spki_der = key.public_key_to_der().map_err(build_error)?;
+    let spki = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(&spki_der)
+        .map_err(|e| X509Error::Build(e.to_string()))?;
+    Ok(digest::sha1(spki.subject_public_key.raw_bytes()))
+}
+
+/// 编码一个 DER TLV（长度支持短格式与 1/2 字节长格式）。
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 4);
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x100 {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// 由 OID 与扩展值（内层 DER）构造扩展。
+fn ext_from_der(oid: &str, critical: bool, inner_der: &[u8]) -> Result<X509Extension, X509Error> {
+    let obj =
+        Asn1Object::from_str(oid).map_err(|e| X509Error::Build(format!("OID {oid} 非法：{e}")))?;
+    let octets = Asn1OctetString::new_from_bytes(inner_der).map_err(build_error)?;
+    X509Extension::new_from_der(&obj, critical, &octets).map_err(build_error)
+}
+
+/// 追加证书扩展。
+fn append_extensions(
+    builder: &mut X509Builder,
+    ca: bool,
+    path_len: Option<u8>,
+    options: &LeafOptions,
+    subject_kid: &[u8; 20],
+    issuer_kid: &[u8; 20],
+) -> Result<(), X509Error> {
+    let mut basic = BasicConstraints::new();
+    basic.critical();
+    if ca {
+        basic.ca();
+        if let Some(path_len) = path_len {
+            basic.pathlen(path_len as u32);
+        }
+    }
+    builder
+        .append_extension(basic.build().map_err(build_error)?)
+        .map_err(build_error)?;
+
+    builder
+        .append_extension(ext_from_der(
+            "2.5.29.14",
+            false,
+            &der_tlv(0x04, subject_kid),
+        )?)
+        .map_err(build_error)?;
+    builder
+        .append_extension(ext_from_der(
+            "2.5.29.35",
+            false,
+            &der_tlv(0x30, &der_tlv(0x80, issuer_kid)),
+        )?)
+        .map_err(build_error)?;
+
+    if !options.key_usage.is_empty() {
+        let mut key_usage = KeyUsage::new();
+        key_usage.critical();
+        for &kind in &options.key_usage {
+            kind.apply(&mut key_usage);
+        }
+        builder
+            .append_extension(key_usage.build().map_err(build_error)?)
+            .map_err(build_error)?;
+    }
+
+    if !options.eku.is_empty() {
+        let mut eku = ExtendedKeyUsage::new();
+        for &kind in &options.eku {
+            kind.apply(&mut eku);
+        }
+        builder
+            .append_extension(eku.build().map_err(build_error)?)
+            .map_err(build_error)?;
+    }
+
+    if !options.san_dns.is_empty() || !options.san_ips.is_empty() {
+        let san = {
+            let ctx = builder.x509v3_context(None, None);
+            let mut san = SubjectAlternativeName::new();
+            for dns in &options.san_dns {
+                san.dns(dns);
+            }
+            for ip in &options.san_ips {
+                san.ip(&ip.to_string());
+            }
+            san.build(&ctx).map_err(build_error)?
+        };
+        builder.append_extension(san).map_err(build_error)?;
+    }
+
+    const STANDARD_EXT_OIDS: [&str; 6] = [
+        "2.5.29.19", // BasicConstraints
+        "2.5.29.14", // SubjectKeyIdentifier
+        "2.5.29.35", // AuthorityKeyIdentifier
+        "2.5.29.15", // KeyUsage
+        "2.5.29.37", // ExtendedKeyUsage
+        "2.5.29.17", // SubjectAltName
+    ];
+    for custom in &options.custom_extensions {
+        let oid = custom.oid.to_string();
+        if STANDARD_EXT_OIDS.contains(&oid.as_str()) {
+            continue;
+        }
+        builder
+            .append_extension(ext_from_der(&oid, custom.critical, &custom.value)?)
+            .map_err(build_error)?;
+    }
+
+    Ok(())
+}
+
+/// 证书参数（CA 标志 / 路径长度 / 有效期 / 扩展）。
+struct CertParams<'a> {
+    ca: bool,
+    path_len: Option<u8>,
+    days: u64,
+    options: &'a LeafOptions,
+}
+
+/// 构建并签名一张证书。
+fn build_cert<T>(
+    subject: &X509Name,
+    issuer: &X509Name,
+    pubkey: &PKeyRef<T>,
+    signer: &PKey<Private>,
+    params: CertParams<'_>,
+) -> Result<String, X509Error>
+where
+    T: HasPublic,
+{
+    let CertParams {
+        ca,
+        path_len,
+        days,
+        options,
+    } = params;
+    let (not_before, not_after) = validity_from_days(days)?;
+    let serial = random_serial()?;
+    let subject_kid = key_id(pubkey)?;
+    let issuer_kid = key_id(signer)?;
+
+    let mut builder = X509Builder::new().map_err(build_error)?;
+    builder.set_version(2).map_err(build_error)?;
+    builder.set_serial_number(&serial).map_err(build_error)?;
+    builder.set_subject_name(subject).map_err(build_error)?;
+    builder.set_issuer_name(issuer).map_err(build_error)?;
+    builder.set_pubkey(pubkey).map_err(build_error)?;
+    builder.set_not_before(&not_before).map_err(build_error)?;
+    builder.set_not_after(&not_after).map_err(build_error)?;
+    append_extensions(
+        &mut builder,
+        ca,
+        path_len,
+        options,
+        &subject_kid,
+        &issuer_kid,
+    )?;
+    builder
+        .sign(signer, MessageDigest::sha256())
+        .map_err(build_error)?;
+    pem_string(builder.build().to_pem().map_err(build_error)?)
+}
+
+/// 生成自签 CA 证书（RSA/EC 通用），返回 PEM。
 ///
 /// `path_len` 为 `None` 表示不限路径长度。
-pub fn self_signed_ca_rsa(
-    key: &rsa::PrivateKey,
+pub fn self_signed_ca(
+    key: &PKey<Private>,
     dn: &str,
     days: u64,
     path_len: Option<u8>,
 ) -> Result<String, X509Error> {
-    use rsa::pkcs1v15::SigningKey;
-    use sha2::Sha256;
+    let name = name_from_dn(dn)?;
+    build_cert(
+        &name,
+        &name,
+        key,
+        key,
+        CertParams {
+            ca: true,
+            path_len,
+            days,
+            options: &LeafOptions::default(),
+        },
+    )
+}
 
-    let subject = name_from_dn(dn)?;
-    let validity = validity_from_days(days)?;
-    let signer = SigningKey::<Sha256>::new(key.clone());
-    let public_key = key.to_public_key();
-    let spki = SubjectPublicKeyInfoOwned::from_key(&public_key)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
+/// 生成自签 CA 证书（兼容旧接口，RSA/EC 由 OpenSSL 自动识别）。
+pub fn self_signed_ca_rsa(
+    key: &PKey<Private>,
+    dn: &str,
+    days: u64,
+    path_len: Option<u8>,
+) -> Result<String, X509Error> {
+    self_signed_ca(key, dn, days, path_len)
+}
 
-    let profile = SimpleProfile {
-        subject: subject.clone(),
-        issuer: subject,
-        ca: true,
-        path_len,
-        options: LeafOptions::default(),
-    };
-
-    let builder = CertificateBuilder::new(profile, random_serial(), validity, spki)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    let cert = builder
-        .build(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    cert.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
+/// 生成自签 CA 证书（兼容旧接口，RSA/EC 由 OpenSSL 自动识别）。
+pub fn self_signed_ca_ec(
+    key: &PKey<Private>,
+    dn: &str,
+    days: u64,
+    path_len: Option<u8>,
+) -> Result<String, X509Error> {
+    self_signed_ca(key, dn, days, path_len)
 }
 
 /// 证书元数据（对齐 `certificate` 表字段，便于入库与展示）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CertMetadata {
     pub serial_hex: String,
     pub subject_dn: String,
@@ -344,114 +458,115 @@ pub struct CsrInfo {
     pub spki_der: Vec<u8>,
 }
 
-/// 生成 CSR（RSA + SHA-256），返回 PEM。
-pub fn generate_csr_rsa(key: &rsa::PrivateKey, dn: &str) -> Result<String, X509Error> {
-    use rsa::pkcs1v15::SigningKey;
-    use sha2::Sha256;
-    use x509_cert::request::RequestBuilder;
-
-    let subject = name_from_dn(dn)?;
-    let signer = SigningKey::<Sha256>::new(key.clone());
-    let builder = RequestBuilder::new(subject).map_err(|e| X509Error::Build(e.to_string()))?;
-    let req = builder
-        .build(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    req.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
-}
-
-/// 验证 CSR 自签名（RFC 2986）。
-///
-/// 支持 RSA PKCS#1 v1.5（SHA-256/384/512）与 ECDSA（SHA-256）；其他算法拒绝。
-fn verify_csr_signature(req: &x509_cert::request::CertReq) -> Result<(), X509Error> {
-    use x509_cert::der::Encode;
-
-    let info_der = req
-        .info
-        .to_der()
-        .map_err(|e| X509Error::Parse(format!("CSR 信息编码失败：{e}")))?;
-    let sig_bytes = req
-        .signature
-        .as_bytes()
-        .ok_or_else(|| X509Error::Parse("CSR 签名不是整字节".to_owned()))?;
-    let spki_der = req
-        .info
-        .public_key
-        .to_der()
-        .map_err(|e| X509Error::Parse(format!("CSR 公钥编码失败：{e}")))?;
-    let oid = req.algorithm.oid.to_string();
-
-    match oid.as_str() {
-        // RSA PKCS#1 v1.5（SHA-256 / SHA-384 / SHA-512）
-        "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13" => {
-            use rsa::pkcs8::DecodePublicKey;
-            use rsa::signature::Verifier;
-            let pub_key = rsa::PublicKey::from_public_key_der(&spki_der)
-                .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
-            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes)
-                .map_err(|_| X509Error::Parse("CSR 签名格式非法".to_owned()))?;
-            let ok = match oid.as_str() {
-                "1.2.840.113549.1.1.11" => {
-                    rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(pub_key)
-                        .verify(&info_der, &sig)
-                        .is_ok()
-                }
-                "1.2.840.113549.1.1.12" => {
-                    rsa::pkcs1v15::VerifyingKey::<sha2::Sha384>::new(pub_key)
-                        .verify(&info_der, &sig)
-                        .is_ok()
-                }
-                _ => rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(pub_key)
-                    .verify(&info_der, &sig)
-                    .is_ok(),
-            };
-            if ok {
-                Ok(())
-            } else {
-                Err(X509Error::Parse("CSR 签名验证失败".to_owned()))
-            }
-        }
-        // ECDSA SHA-256（P-256）
-        "1.2.840.10045.4.3.2" => {
-            use p256::ecdsa::signature::Verifier;
-            use p256::pkcs8::DecodePublicKey;
-            let pub_key = p256::PublicKey::from_public_key_der(&spki_der)
-                .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
-            let vk = p256::ecdsa::VerifyingKey::from(pub_key);
-            let sig = ecdsa::der::Signature::<p256::NistP256>::try_from(sig_bytes)
-                .map_err(|_| X509Error::Parse("CSR 签名格式非法".to_owned()))?;
-            if vk.verify(&info_der, &sig).is_ok() {
-                Ok(())
-            } else {
-                Err(X509Error::Parse("CSR 签名验证失败".to_owned()))
-            }
-        }
-        other => Err(X509Error::Parse(format!("不支持的 CSR 签名算法：{other}"))),
+/// 用 OpenSSL 格式化 X509Name，便于展示。
+fn format_name(name: &X509NameRef) -> String {
+    let mut parts = Vec::new();
+    for entry in name.entries() {
+        let nid = entry.object().nid();
+        let key = nid
+            .short_name()
+            .ok()
+            .or_else(|| nid.long_name().ok())
+            .unwrap_or("OID");
+        let value = entry
+            .data()
+            .to_string()
+            .unwrap_or_else(|_| String::from_utf8_lossy(entry.data().as_slice()).into_owned());
+        parts.push(format!("{key}={value}"));
     }
+    parts.join(", ")
 }
 
-/// 解析 CSR PEM。
-pub fn parse_csr(csr_pem: &str) -> Result<CsrInfo, X509Error> {
-    use x509_cert::der::{DecodePem, Encode};
-    use x509_cert::request::CertReq;
+/// 生成 CSR（RSA/EC 通用），返回 PEM。
+pub fn generate_csr(key: &PKey<Private>, dn: &str) -> Result<String, X509Error> {
+    let subject = name_from_dn(dn)?;
+    let mut builder = X509ReqBuilder::new().map_err(build_error)?;
+    builder.set_version(0).map_err(build_error)?;
+    builder.set_subject_name(&subject).map_err(build_error)?;
+    builder.set_pubkey(key).map_err(build_error)?;
+    builder
+        .sign(key, MessageDigest::sha256())
+        .map_err(build_error)?;
+    pem_string(builder.build().to_pem().map_err(build_error)?)
+}
 
-    let req = CertReq::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
-    verify_csr_signature(&req)?;
-    let spki_der = req
-        .info
-        .public_key
-        .to_der()
+/// 生成 CSR（兼容旧接口）。
+pub fn generate_csr_rsa(key: &PKey<Private>, dn: &str) -> Result<String, X509Error> {
+    generate_csr(key, dn)
+}
+
+/// 生成 CSR（兼容旧接口）。
+pub fn generate_csr_ec(key: &PKey<Private>, dn: &str) -> Result<String, X509Error> {
+    generate_csr(key, dn)
+}
+
+/// 解析 CSR PEM，并验证其自签名（RFC 2986）。
+pub fn parse_csr(csr_pem: &str) -> Result<CsrInfo, X509Error> {
+    let req = X509Req::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
+    let public_key = req
+        .public_key()
+        .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
+    let verified = req
+        .verify(&public_key)
+        .map_err(|e| X509Error::Parse(format!("CSR 签名验证失败：{e}")))?;
+    if !verified {
+        return Err(X509Error::Parse("CSR 签名验证失败".to_owned()));
+    }
+    let spki_der = public_key
+        .public_key_to_der()
         .map_err(|e| X509Error::Encode(e.to_string()))?;
     Ok(CsrInfo {
-        subject_dn: req.info.subject.to_string(),
-        public_key_algorithm: req.info.public_key.algorithm.oid.to_string(),
+        subject_dn: format_name(req.subject_name()),
+        public_key_algorithm: match public_key.id() {
+            Id::RSA => "RSA",
+            Id::EC => "EC",
+            _ => "UNKNOWN",
+        }
+        .to_owned(),
         spki_der,
     })
 }
 
+/// 用 CA 私钥为 CSR 签发叶子证书，可指定 KeyUsage/EKU/SAN。
+pub fn issue_from_csr_with(
+    ca_key: &PKey<Private>,
+    ca_dn: &str,
+    csr_pem: &str,
+    days: u64,
+    options: &LeafOptions,
+) -> Result<String, X509Error> {
+    let req = X509Req::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
+    let leaf_key = req
+        .public_key()
+        .map_err(|e| X509Error::Parse(format!("CSR 公钥解析失败：{e}")))?;
+    let verified = req
+        .verify(&leaf_key)
+        .map_err(|e| X509Error::Parse(format!("CSR 签名验证失败：{e}")))?;
+    if !verified {
+        return Err(X509Error::Parse("CSR 签名验证失败".to_owned()));
+    }
+
+    let subject = req.subject_name().to_owned().map_err(build_error)?;
+    let issuer = name_from_dn(ca_dn)?;
+    // 证书公钥来自 CSR；签发者公钥来自 CA 私钥。OpenSSL 的 PKey<Private>
+    // 同时实现了 HasPublic，可直接作为 set_pubkey 的输入。
+    build_cert(
+        &subject,
+        &issuer,
+        &leaf_key,
+        ca_key,
+        CertParams {
+            ca: false,
+            path_len: None,
+            days,
+            options,
+        },
+    )
+}
+
 /// 用 CA（RSA 私钥）为 CSR 签发叶子证书（默认扩展），返回 PEM。
 pub fn issue_from_csr_rsa(
-    ca_key: &rsa::PrivateKey,
+    ca_key: &PKey<Private>,
     ca_dn: &str,
     csr_pem: &str,
     days: u64,
@@ -461,88 +576,18 @@ pub fn issue_from_csr_rsa(
 
 /// 用 CA（RSA 私钥）为 CSR 签发叶子证书，可指定 KeyUsage/EKU/SAN。
 pub fn issue_from_csr_rsa_with(
-    ca_key: &rsa::PrivateKey,
+    ca_key: &PKey<Private>,
     ca_dn: &str,
     csr_pem: &str,
     days: u64,
     options: &LeafOptions,
 ) -> Result<String, X509Error> {
-    use rsa::pkcs1v15::SigningKey;
-    use sha2::Sha256;
-
-    let csr = parse_csr(csr_pem)?;
-    let subject = name_from_dn(&csr.subject_dn)?;
-    let issuer = name_from_dn(ca_dn)?;
-    let validity = validity_from_days(days)?;
-    let spki = SubjectPublicKeyInfoOwned::try_from(csr.spki_der.as_slice())
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-
-    let signer = SigningKey::<Sha256>::new(ca_key.clone());
-    let profile = SimpleProfile {
-        subject,
-        issuer,
-        ca: false,
-        path_len: None,
-        options: options.clone(),
-    };
-    let builder = CertificateBuilder::new(profile, random_serial(), validity, spki)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    let cert = builder
-        .build(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    cert.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
-}
-
-/// 生成 P-256 自签 CA 证书（ECDSA + SHA-256），返回 PEM。
-pub fn self_signed_ca_ec(
-    key: &p256::SecretKey,
-    dn: &str,
-    days: u64,
-    path_len: Option<u8>,
-) -> Result<String, X509Error> {
-    use p256::ecdsa::SigningKey;
-
-    let subject = name_from_dn(dn)?;
-    let validity = validity_from_days(days)?;
-    let signer = SigningKey::from(key.clone());
-    let spki = SubjectPublicKeyInfoOwned::from_key(signer.verifying_key())
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-
-    let profile = SimpleProfile {
-        subject: subject.clone(),
-        issuer: subject,
-        ca: true,
-        path_len,
-        options: LeafOptions::default(),
-    };
-    let builder = CertificateBuilder::new(profile, random_serial(), validity, spki)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    let cert = builder
-        .build::<_, ecdsa::der::Signature<p256::NistP256>>(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    cert.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
-}
-
-/// 生成 P-256 CSR，返回 PEM。
-pub fn generate_csr_ec(key: &p256::SecretKey, dn: &str) -> Result<String, X509Error> {
-    use p256::ecdsa::SigningKey;
-    use x509_cert::request::RequestBuilder;
-
-    let subject = name_from_dn(dn)?;
-    let signer = SigningKey::from(key.clone());
-    let builder = RequestBuilder::new(subject).map_err(|e| X509Error::Build(e.to_string()))?;
-    let req = builder
-        .build::<_, ecdsa::der::Signature<p256::NistP256>>(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    req.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
+    issue_from_csr_with(ca_key, ca_dn, csr_pem, days, options)
 }
 
 /// 用 P-256 CA 为 CSR 签发叶子证书（默认扩展），返回 PEM。
 pub fn issue_from_csr_ec(
-    ca_key: &p256::SecretKey,
+    ca_key: &PKey<Private>,
     ca_dn: &str,
     csr_pem: &str,
     days: u64,
@@ -552,36 +597,13 @@ pub fn issue_from_csr_ec(
 
 /// 用 P-256 CA 为 CSR 签发叶子证书，可指定 KeyUsage/EKU/SAN。
 pub fn issue_from_csr_ec_with(
-    ca_key: &p256::SecretKey,
+    ca_key: &PKey<Private>,
     ca_dn: &str,
     csr_pem: &str,
     days: u64,
     options: &LeafOptions,
 ) -> Result<String, X509Error> {
-    use p256::ecdsa::SigningKey;
-
-    let csr = parse_csr(csr_pem)?;
-    let subject = name_from_dn(&csr.subject_dn)?;
-    let issuer = name_from_dn(ca_dn)?;
-    let validity = validity_from_days(days)?;
-    let spki = SubjectPublicKeyInfoOwned::try_from(csr.spki_der.as_slice())
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-
-    let signer = SigningKey::from(ca_key.clone());
-    let profile = SimpleProfile {
-        subject,
-        issuer,
-        ca: false,
-        path_len: None,
-        options: options.clone(),
-    };
-    let builder = CertificateBuilder::new(profile, random_serial(), validity, spki)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    let cert = builder
-        .build::<_, ecdsa::der::Signature<p256::NistP256>>(&signer)
-        .map_err(|e| X509Error::Build(e.to_string()))?;
-    cert.to_pem(LineEnding::LF)
-        .map_err(|e| X509Error::Encode(e.to_string()))
+    issue_from_csr_with(ca_key, ca_dn, csr_pem, days, options)
 }
 
 #[cfg(test)]
@@ -684,6 +706,38 @@ mod tests {
         let leaf_aki = aki_of(&leaf).expect("leaf 应有 AKI");
         assert_eq!(leaf_aki, ca_ski, "叶子 AKI 必须等于 CA 的 SKI");
         assert_ne!(leaf_aki, leaf_ski, "叶子 AKI 不应等于自身 SKI");
+    }
+
+    #[test]
+    fn leaf_verifies_with_openssl_cli() {
+        let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let ca_pem = self_signed_ca_rsa(&ca_key, "CN=Demo CA,O=Demo,C=CN", 30, Some(0)).unwrap();
+        let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();
+        let csr = generate_csr_rsa(&leaf_key, "CN=leaf.example.com,O=Demo,C=CN").unwrap();
+        let leaf_pem = issue_from_csr_rsa(&ca_key, "CN=Demo CA,O=Demo,C=CN", &csr, 30).unwrap();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let ca_path = dir.join(format!("pki-ca-{pid}.pem"));
+        let leaf_path = dir.join(format!("pki-leaf-{pid}.pem"));
+        std::fs::write(&ca_path, ca_pem).unwrap();
+        std::fs::write(&leaf_path, leaf_pem).unwrap();
+
+        let out = std::process::Command::new("openssl")
+            .arg("verify")
+            .arg("-CAfile")
+            .arg(&ca_path)
+            .arg(&leaf_path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&ca_path);
+        let _ = std::fs::remove_file(&leaf_path);
+        assert!(
+            out.status.success(),
+            "openssl verify 应通过：{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

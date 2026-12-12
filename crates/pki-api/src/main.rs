@@ -1,12 +1,16 @@
 //! `pki-api`：rust-openssl-pki 的 REST API web 服务。
 //!
-//! 基于 axum 提供 REST 接口，并通过 sqlx 连接 PostgreSQL。
+//! 基于 axum 提供 REST 接口，并通过 sqlx 连接 SQLite。
 //! 管理后台（`pki-admin`）通过本服务暴露的 HTTP 接口进行交互。
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use pki_core::{ServiceStatus, APP_NAME};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info};
 
@@ -16,11 +20,31 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8083";
 /// 默认数据库连接池上限（可由环境变量 `PKI_DB_MAX_CONNS` 覆盖）。
 const DEFAULT_DB_MAX_CONNS: u32 = 5;
 
+const APP_DIR_NAME: &str = "rust-openssl-pki";
+
+/// 构建 SQLite 连接选项：默认使用用户数据目录下的 `pki.db`。
+fn build_db_options() -> SqliteConnectOptions {
+    let options = match std::env::var("DATABASE_URL") {
+        Ok(url) => SqliteConnectOptions::from_str(&url).expect("DATABASE_URL 格式无效"),
+        Err(_) => {
+            let base = dirs::data_dir()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let dir = base.join(APP_DIR_NAME);
+            std::fs::create_dir_all(&dir).expect("创建数据目录失败");
+            SqliteConnectOptions::new().filename(dir.join("pki.db"))
+        }
+    };
+    options
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5))
+}
+
 /// 应用共享状态（通过 axum `State` 注入各 handler）。
 #[derive(Clone)]
 struct AppState {
-    /// PostgreSQL 连接池。
-    db: PgPool,
+    /// SQLite 连接池。
+    db: SqlitePool,
 }
 
 #[tokio::main]
@@ -28,10 +52,6 @@ async fn main() {
     // 加载 .env（若不存在则忽略）。请勿将 .env 提交到 Git。
     let _ = dotenvy::dotenv();
     init_tracing();
-
-    // 数据库连接串由 .env 提供，避免硬编码凭据。
-    let database_url =
-        std::env::var("DATABASE_URL").expect("未设置 DATABASE_URL（请在 .env 中配置）");
 
     let max_connections = std::env::var("PKI_DB_MAX_CONNS")
         .ok()
@@ -41,12 +61,10 @@ async fn main() {
     let listen_addr =
         std::env::var("PKI_API_ADDR").unwrap_or_else(|_| DEFAULT_LISTEN_ADDR.to_string());
 
-    // 使用 connect_lazy 延迟建立连接：数据库暂不可用时服务仍能启动，
-    // 真正的连接在首次使用连接池时发生。
-    let pool = PgPoolOptions::new()
+    // 使用延迟连接：数据库暂不可用时服务仍能启动，真正的连接在首次请求时建立。
+    let pool = SqlitePoolOptions::new()
         .max_connections(max_connections)
-        .connect_lazy(&database_url)
-        .expect("DATABASE_URL 格式无效");
+        .connect_lazy_with(build_db_options());
 
     let app = build_router(AppState { db: pool });
 
@@ -149,11 +167,12 @@ mod tests {
 
     /// 构造指向**不可用**数据库的状态，用于失败路径测试。
     fn unavailable_state() -> AppState {
-        let pool = PgPoolOptions::new()
+        let options = SqliteConnectOptions::from_str("sqlite:///__pki_missing_dir__/pki.db")
+            .expect("测试连接串应有效");
+        let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(2))
-            .connect_lazy("postgres://user:pass@127.0.0.1:1/unavailable")
-            .expect("测试连接串应有效");
+            .connect_lazy_with(options);
         AppState { db: pool }
     }
 
