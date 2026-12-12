@@ -128,12 +128,17 @@ pub fn name_from_dn(dn: &str) -> Result<X509Name, X509Error> {
     X509Name::from_der(&der).map_err(|e| X509Error::InvalidDn(e.to_string()))
 }
 
-/// 由天数构造有效期（从当前时刻起）。
+/// 由天数构造有效期（从当前时刻起，notBefore 回拨 5 分钟容忍时钟偏差）。
 fn validity_from_days(days: u64) -> Result<(Asn1Time, Asn1Time), X509Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| X509Error::Validity(e.to_string()))?
+        .as_secs() as i64;
     let days = u32::try_from(days).unwrap_or(u32::MAX);
-    let not_before = Asn1Time::days_from_now(0).map_err(|e| X509Error::Validity(e.to_string()))?;
-    let not_after =
-        Asn1Time::days_from_now(days).map_err(|e| X509Error::Validity(e.to_string()))?;
+    let not_before =
+        Asn1Time::from_unix(now - 300).map_err(|e| X509Error::Validity(e.to_string()))?;
+    let not_after = Asn1Time::from_unix(now + i64::from(days) * 86_400)
+        .map_err(|e| X509Error::Validity(e.to_string()))?;
     Ok((not_before, not_after))
 }
 
@@ -151,6 +156,8 @@ fn random_serial() -> Result<Asn1Integer, X509Error> {
 }
 
 /// 计算 RFC 5280 的 key identifier：SHA-1(subjectPublicKey BIT STRING contents)。
+///
+/// SHA-1 是 RFC 5280 §4.2.1.2 方法 1 的规定做法，仅用于标识、不用于安全用途。
 fn key_id<T>(key: &PKeyRef<T>) -> Result<[u8; 20], X509Error>
 where
     T: HasPublic,
@@ -708,8 +715,20 @@ mod tests {
         assert_ne!(leaf_aki, leaf_ski, "叶子 AKI 不应等于自身 SKI");
     }
 
+    fn openssl_available() -> bool {
+        std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
     #[test]
     fn leaf_verifies_with_openssl_cli() {
+        if !openssl_available() {
+            eprintln!("skip: 未找到 openssl CLI");
+            return;
+        }
         let ca_key = crate::utils::keys::generate_rsa(2048).unwrap();
         let ca_pem = self_signed_ca_rsa(&ca_key, "CN=Demo CA,O=Demo,C=CN", 30, Some(0)).unwrap();
         let leaf_key = crate::utils::keys::generate_rsa(2048).unwrap();

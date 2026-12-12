@@ -38,6 +38,9 @@ impl KeyAlgorithm {
 }
 
 /// 本地持有的私钥（OpenSSL `PKey<Private>`）。
+///
+/// 释放由 OpenSSL 负责；其 RSA/EC 释放路径会清理私有分量。
+/// 显式 zeroize / 内存锁定与 CA 持久化方案一并处理。
 #[derive(Clone)]
 pub enum LocalKey {
     Rsa(PKey<Private>),

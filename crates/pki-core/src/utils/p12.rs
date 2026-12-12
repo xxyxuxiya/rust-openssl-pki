@@ -90,8 +90,20 @@ mod tests {
         assert!(parsed.pkey.is_some());
     }
 
+    fn openssl_available() -> bool {
+        std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
     #[test]
     fn openssl_p12_readable_by_openssl() {
+        if !openssl_available() {
+            eprintln!("skip: 未找到 openssl CLI");
+            return;
+        }
         let key = crate::utils::keys::generate_rsa(2048).unwrap();
         let cert = crate::utils::x509::self_signed_ca_rsa(&key, "CN=OSS,O=Demo,C=CN", 30, Some(0))
             .unwrap();

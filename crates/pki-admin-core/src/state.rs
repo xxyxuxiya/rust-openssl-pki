@@ -30,6 +30,16 @@ pub struct AdminState {
     issued: Vec<IssuedState>,
 }
 
+impl Drop for AdminState {
+    fn drop(&mut self) {
+        // 显式按序释放私钥；OpenSSL 在释放 RSA/EC 私钥时会清理私有分量。
+        // 显式 zeroize / 内存锁定留待 CA 持久化方案一并实现。
+        self.ca = None;
+        self.leaf_key = None;
+        self.issued.clear();
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaInfo {
