@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "默认能力：允许主窗口调用核心 API",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
