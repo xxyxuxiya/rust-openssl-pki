@@ -23,8 +23,8 @@ pub enum KeyError {
 ///
 /// `bit_size` 不得小于 1024（与参考实现一致；生产建议 2048 及以上）。
 pub fn generate_rsa(bit_size: usize) -> Result<PrivateKey, KeyError> {
-    if bit_size < 1024 {
-        return Err(KeyError::Generation("RSA 密钥长度不能小于 1024 bit".into()));
+    if bit_size < 2048 {
+        return Err(KeyError::Generation("RSA 密钥长度不能小于 2048 bit".into()));
     }
     let mut rng = SysRng;
     PrivateKey::new(&mut rng, bit_size).map_err(|e| KeyError::Generation(e.to_string()))
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn rsa_pem_roundtrip() {
         // 1024 bit 仅用于测试速度；生产应 >= 2048。
-        let key = generate_rsa(1024).unwrap();
+        let key = generate_rsa(2048).unwrap();
         let pem = rsa_private_to_pem(&key).unwrap();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"));
         assert!(pem.contains("-----END PRIVATE KEY-----"));

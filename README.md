@@ -6,7 +6,7 @@
 |-------|------|------|
 | `pki-admin` | 桌面应用 (bin) | **自带 UI 的管理后台软件**，基于 egui / eframe 原生 GUI |
 | `pki-api` | Web 服务 (bin) | **REST API 接口的 web 应用**，基于 axum |
-| `pki-core` | 库 (lib) | 两者共享的核心领域逻辑（后续落地证书 / 密钥能力） |
+| `pki-core` | 库 (lib) | 共享核心库：密钥 / 证书 / CSR / P12、签发模板（纯 Rust 密码学栈） |
 
 ## 目录结构
 
@@ -27,11 +27,16 @@ rust-openssl-pki/
 │   └── extensions.json
 └── crates/
     ├── pki-core/           # 共享核心库
-    │   └── src/lib.rs
+    │   └── src/
+    │       ├── lib.rs
+    │       ├── pki.rs       # 高层封装（密钥 / CA / CSR / 签发 / P12）
+    │       ├── template.rs  # 签发模板（ASN.1 结构文本存储）
+    │       └── utils/       # serial / digest / kdf / aead / pem / keys / x509 / p12
     ├── pki-api/            # REST API 服务（axum）
     │   └── src/main.rs
     └── pki-admin/          # 管理后台桌面应用（egui）
-        └── src/main.rs
+        ├── src/main.rs
+        └── src/db.rs        # 直连 PostgreSQL（模板 CRUD）
 ```
 
 ## 环境要求
@@ -113,7 +118,11 @@ curl http://127.0.0.1:8083/health
 cargo run -p pki-admin
 ```
 
-打开一个原生桌面窗口，界面包含「REST API 服务地址」输入框、「测试连接」按钮以及证书 / 密钥 / 系统设置等占位菜单。
+打开原生桌面窗口（DBX 风格布局：顶栏 / 标签栏 / 左侧对象树 / 中央工作区 / 右侧详情 / 状态栏），
+本地完成：CA 管理（RSA/EC）、签发模板（多模板、ASN.1 结构预览）、按模板签发、导出 P12（口令外部输入）。
+
+> 架构说明：`pki-admin` **不调用 `pki-api`**，模板等数据**直连 PostgreSQL**（读 `.env` 的 `DATABASE_URL`）。
+> 私钥只存在于内存，**程序退出即丢失**；唯一持久化方式是导出 P12（CA 加密入库为后续计划）。
 
 ## 测试与质量门禁
 
@@ -124,10 +133,12 @@ cargo test --workspace                              # 单元测试
 cargo build --workspace --all-targets               # 构建
 ```
 
-上述四步与 CI（`.github/workflows/ci.yml`）完全一致，提交前建议本地跑一遍。当前测试覆盖：
+上述四步与 CI（`.github/workflows/ci.yml`）完全一致，提交前建议本地跑一遍。测试覆盖：
 
-- `/health` 正常路径（`200` + `status=ok`）
-- `/api/v1/db/health` 失败路径（`503` + 响应体**不含** `error` 字段，防止信息泄露回归）
+- pki-core（41 项）：RFC 5869 / RFC 4231 / PBKDF2 标准向量、AES-GCM 往返与篡改检测、
+  RSA/EC 密钥、自签/CSR/签发往返、**叶子 AKI == CA.SKI**、CSR 篡改被拒、DN 注入被拒、
+  模板 ASN.1 文本往返、P12 **可被 OpenSSL 读取**
+- pki-api（2 项）：`/health` 正常、`/api/v1/db/health` 失败路径（响应体不含 `error`）
 
 ## 优雅停机
 
@@ -144,10 +155,10 @@ cargo build --workspace --all-targets               # 构建
 
 ## 后续计划
 
-- [ ] 在 `pki-core` 中接入 `openssl`，实现证书签发、密钥管理等核心能力
-- [ ] `pki-api` 提供证书 / 密钥相关 REST 接口
-- [ ] `pki-admin` 通过 REST 接口与 `pki-api` 联调，实现可视化管理
-- [ ] 增加持久化（数据库 / 文件存储）与认证鉴权
+- [x] `pki-core`：纯 Rust 实现密钥、自签 CA、CSR、签发、自定义 OID、P12、签发模板（未使用 `openssl` crate，改用 `x509-cert` / `rsa` / `p256`）
+- [ ] `pki-api`：提供**仅接收 CSR** 的证书签发 REST 接口（+ 查询 / 吊销）
+- [ ] `pki-admin`：CA 持久化（私钥 AES-256-GCM 加密入库）
+- [ ] 模板扩展（SAN IP、Policy OID）与认证鉴权
 
 ## 许可证
 

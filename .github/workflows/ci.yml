@@ -16,6 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 安装 Linux 系统依赖（eframe / winit 构建所需）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-x11-dev
+
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
         with:

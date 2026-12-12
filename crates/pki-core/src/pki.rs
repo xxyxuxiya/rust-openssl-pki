@@ -145,14 +145,8 @@ pub fn export_p12(
     password: &str,
     alias: &str,
 ) -> Result<Vec<u8>, String> {
-    use rsa::pkcs8::EncodePrivateKey;
-
-    let key_der = match key {
-        LocalKey::Rsa(k) => k.to_pkcs8_der().map_err(|e| e.to_string())?,
-        LocalKey::Ec(k) => k.to_pkcs8_der().map_err(|e| e.to_string())?,
-    };
-    p12::build_p12_from_pkcs8(key_der.as_bytes(), cert_pem, ca_pems, password, alias)
-        .map_err(|e| e.to_string())
+    let key_pem = key_to_pem(key)?;
+    p12::build_p12_openssl(&key_pem, cert_pem, ca_pems, password, alias).map_err(|e| e.to_string())
 }
 
 /// 解析证书元数据。
