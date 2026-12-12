@@ -8,8 +8,8 @@
 </head>
 <body class="dark">
   <div id="app">
-    <header id="toolbar">
-      <div class="brand">rust-openssl-pki 管理后台</div>
+    <header id="toolbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>rust-openssl-pki 管理后台</div>
       <div class="toolbar-actions">
         <button data-action="new-template">＋ 新建模板</button>
         <button data-action="new-ca">＋ 新建 CA</button>
@@ -18,6 +18,11 @@
       <div class="toolbar-right">
         <button data-action="toggle-details" id="details-toggle">隐藏详情</button>
         <button data-action="toggle-theme" id="theme-toggle">☀ 浅色</button>
+        <div class="window-controls">
+          <button class="window-control" data-action="window-min" title="最小化">—</button>
+          <button class="window-control" data-action="window-max" title="最大化 / 还原">□</button>
+          <button class="window-control window-close" data-action="window-close" title="关闭">×</button>
+        </div>
       </div>
     </header>
     <nav id="tabbar"></nav>
