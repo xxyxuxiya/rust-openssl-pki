@@ -3,9 +3,6 @@
 **/*.rs.bk
 *.pdb
 
-# Tauri 生成的权限 schema
-/crates/pki-admin/gen/
-
 # IDE / 编辑器
 .idea/
 *.iml
