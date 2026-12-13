@@ -5,17 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "rust-openssl-pki 管理后台桌面应用（Tauri）"
+description = "rust-openssl-pki 管理后台桌面应用（GPUI）"
 
 [[bin]]
 name = "pki-admin"
 path = "src/main.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+embed-resource = "3.0.12"
 
 [dependencies]
-pki-admin-core.workspace = true
+dirs = "7"
+gpui-kit = "0.13"
+keyring = "4.2.0"
 pki-core.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
-tauri = { version = "2", features = [] }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql", "any", "tls-rustls"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
+url = "2"

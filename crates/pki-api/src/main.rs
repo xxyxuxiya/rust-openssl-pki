@@ -1,8 +1,8 @@
 //! `pki-api`：rust-openssl-pki 的 REST API web 服务。
 //!
 //! 基于 axum 提供 REST 接口，并通过 sqlx 连接 SQLite。
-//! 管理后台（`pki-admin` / `pki-admin-gpui`）直接使用 `pki-admin-core` 与
-//! SQLite，不调用本服务；本服务面向独立的 HTTP 客户端（CSR-only 签发待实现）。
+//! 管理后台（`pki-admin`）直接使用内置 `state` / `db` 模块与 SQLite，
+//! 不调用本服务；本服务面向独立的 HTTP 客户端（CSR-only 签发待实现）。
 
 use std::path::PathBuf;
 use std::str::FromStr;

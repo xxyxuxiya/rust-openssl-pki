@@ -3,9 +3,7 @@ resolver = "2"
 members = [
     "crates/pki-core",
     "crates/pki-api",
-    "crates/pki-admin-core",
     "crates/pki-admin",
-    "crates/pki-admin-gpui",
 ]
 
 [workspace.package]
@@ -17,4 +15,3 @@ authors = ["rust-openssl-pki contributors"]
 
 [workspace.dependencies]
 pki-core = { path = "crates/pki-core" }
-pki-admin-core = { path = "crates/pki-admin-core" }

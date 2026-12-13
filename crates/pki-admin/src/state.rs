@@ -472,7 +472,7 @@ mod tests {
         let own = state.issue(&csr, 30, &LeafOptions::default()).unwrap();
         assert!(own.has_key);
 
-        let dir = std::env::temp_dir().join(format!("pki-admin-core-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pki-admin-{}", std::process::id()));
         let exported = state
             .export_p12(&own.serial, "changeit", "own", &dir.to_string_lossy())
             .unwrap();
