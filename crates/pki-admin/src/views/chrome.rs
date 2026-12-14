@@ -1,25 +1,72 @@
 //! 顶栏、标签栏、侧栏、内容壳、详情与状态栏。
 
+use std::sync::Arc;
+
 use crate::prelude::*;
 
 impl Render for PkiAdminApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.db_startup_started {
+            self.db_startup_started = true;
+            if self.db.config().kind.is_remote() {
+                let config = self.db.config().clone();
+                let task = cx.background_executor().spawn(async move {
+                    let password = crate::config::load_password().ok().flatten();
+                    let has_password = password.is_some();
+                    let db =
+                        crate::db::TemplateDb::connect_with_fallback(config, password.as_deref());
+                    let list = db.list();
+                    (db, list, has_password)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let (db, list, has_password) = task.await;
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.db = Arc::new(db);
+                        this.db_has_password = has_password;
+                        this.apply_template_list(list);
+                        this.refresh_state();
+                        this.status = this
+                            .db_warning
+                            .clone()
+                            .unwrap_or_else(|| format!("已连接 {}", this.db.active().label()));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
         let p = self.palette();
-        let mut main = h_flex()
+        self.viewport_width = window.bounds().size.width.as_f32();
+        self.viewport_height = window.bounds().size.height.as_f32();
+        let width = self.viewport_width;
+        let sidebar_w = px((width * 0.13).clamp(220., 340.));
+        let details_w = px((width * 0.18).clamp(300., 460.));
+        let mut right = h_flex()
             .flex_1()
             .min_h(px(0.))
-            .child(self.render_sidebar(cx))
             .child(self.render_content(cx));
         if self.details_open {
-            main = main.child(self.render_details(cx));
+            right = right.child(self.render_details(cx, details_w));
         }
+        let body = h_flex()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.render_sidebar(cx, sidebar_w))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .child(self.render_tabs(cx))
+                    .child(right),
+            );
         v_flex()
             .size_full()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .child(self.render_toolbar(cx))
-            .child(self.render_tabs(cx))
-            .child(main)
+            .child(body)
             .child(self.render_status(cx))
     }
 }
@@ -27,62 +74,58 @@ impl Render for PkiAdminApp {
 impl PkiAdminApp {
     pub(crate) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let p = self.palette();
-        TitleBar::new()
+        let has_root = self.cas.iter().any(|ca| ca.role == CaRole::Root);
+        let mut bar = TitleBar::new()
             .w_full()
             .gap_2()
             .bg(rgb(p.panel))
             .border_color(rgb(p.border))
             .child(
-                Label::new("rust-openssl-pki 管理后台")
-                    .font_bold()
-                    .text_color(rgb(p.accent)),
-            )
-            .child(
                 Button::new("toolbar-new-template")
+                    .ghost()
                     .label("＋ 新建模板")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.tab = Tab::Templates;
                         this.do_template_new(window, cx);
                     })),
-            )
-            .child(
-                Button::new("toolbar-new-ca")
-                    .label("＋ 新建 CA")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Ca;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("toolbar-new-issue")
-                    .label("＋ 签发证书")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = Tab::Issue;
-                        cx.notify();
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("toolbar-details")
-                    .label(if self.details_open {
-                        "隐藏详情"
-                    } else {
-                        "显示详情"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.details_open = !this.details_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("toolbar-theme")
-                    .label(if self.dark {
-                        "☀ 浅色"
-                    } else {
-                        "🌙 深色"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-            )
+            );
+        if !has_root {
+            bar = bar.child(
+                Button::new("toolbar-new-root-ca")
+                    .ghost()
+                    .label("＋ 新建根 CA")
+                    .on_click(cx.listener(|this, _, _, cx| this.begin_create_root(cx))),
+            );
+        }
+        bar.child(
+            Button::new("toolbar-new-issue")
+                .ghost()
+                .label("＋ 签发证书")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tab = Tab::Issue;
+                    cx.notify();
+                })),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("toolbar-details")
+                .ghost()
+                .label(if self.details_open {
+                    "隐藏详情"
+                } else {
+                    "显示详情"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.details_open = !this.details_open;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("toolbar-theme")
+                .ghost()
+                .label(if self.dark { "☀" } else { "🌙" })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+        )
     }
 
     pub(crate) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
@@ -110,12 +153,15 @@ impl PkiAdminApp {
         row
     }
 
-    pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+    pub(crate) fn render_sidebar(
+        &self,
+        cx: &mut Context<Self>,
+        width: Pixels,
+    ) -> impl IntoElement + 'static {
         let p = self.palette();
-        let ca_selected = self.selected.as_deref() == Some("ca");
         let mut sidebar = v_flex()
             .id("sidebar")
-            .w(px(250.))
+            .w(width)
             .h_full()
             .p_2()
             .gap_1()
@@ -123,35 +169,33 @@ impl PkiAdminApp {
             .border_r_1()
             .border_color(rgb(p.border))
             .overflow_y_scroll()
-            .child(Label::new("对象").text_xs().text_color(rgb(p.muted)).mb_1());
-        let mut ca_button = Button::new("sidebar-ca")
-            .label(match &self.ca {
-                Some(ca) => format!("🔒 {}", ca.dn),
-                None => "🔒 (未创建)".to_owned(),
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.selected = Some("ca".to_owned());
-                this.tab = Tab::Ca;
-                cx.notify();
-            }));
-        if ca_selected {
-            ca_button = ca_button.primary();
+            .child(
+                Label::new("根证书 CA")
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .mb_1(),
+            );
+        let roots: Vec<&CaInfo> = self
+            .cas
+            .iter()
+            .filter(|ca| ca.role == CaRole::Root)
+            .collect();
+        if roots.is_empty() {
+            sidebar = sidebar.child(
+                Label::new("（尚未创建根 CA）")
+                    .text_sm()
+                    .text_color(rgb(p.muted)),
+            );
         }
-        sidebar = sidebar.child(ca_button);
-        sidebar = sidebar.child(
-            Label::new(format!("证书（{}）", self.issued.len()))
-                .text_xs()
-                .text_color(rgb(p.muted))
-                .mt_2(),
-        );
-        for cert in &self.issued {
-            let serial = cert.serial.clone();
-            let selected = self.selected.as_deref() == Some(serial.as_str());
-            let mut button = Button::new(SharedString::from(format!("sidebar-cert-{serial}")))
-                .label(format!("📄 {}", cert.subject))
+        for ca in roots {
+            let serial = ca.serial.clone();
+            let selected = self.selected_root.as_deref() == Some(serial.as_str());
+            let status = if ca.online { "[在线]" } else { "[离线]" };
+            let mut button = Button::new(SharedString::from(format!("sidebar-root-{serial}")))
+                .label(format!("🔒 {} {}", status, ca.dn))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(serial.clone());
-                    this.tab = Tab::Issue;
+                    this.select_root(&serial);
+                    this.tab = Tab::Tree;
                     cx.notify();
                 }));
             if selected {
@@ -165,6 +209,7 @@ impl PkiAdminApp {
     pub(crate) fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let content: AnyElement = match self.tab {
             Tab::Overview => self.render_overview(cx).into_any_element(),
+            Tab::Tree => self.render_tree(cx).into_any_element(),
             Tab::Issue => self.render_issue(cx).into_any_element(),
             Tab::Templates => self.render_templates(cx).into_any_element(),
             Tab::Ca => self.render_ca(cx).into_any_element(),
@@ -181,19 +226,17 @@ impl PkiAdminApp {
             .child(content)
     }
 
-    pub(crate) fn render_details(&self, _cx: &mut Context<Self>) -> impl IntoElement + 'static {
+    pub(crate) fn render_details(
+        &self,
+        _cx: &mut Context<Self>,
+        width: Pixels,
+    ) -> impl IntoElement + 'static {
         let p = self.palette();
         let meta = self.selected_meta().cloned();
-        let title = if self.selected.as_deref() == Some("ca") {
-            "CA".to_owned()
-        } else {
-            self.selected
-                .clone()
-                .unwrap_or_else(|| "未选择任何对象".to_owned())
-        };
-        v_flex()
+        let title = self.selected_title();
+        let mut details = v_flex()
             .id("details")
-            .w(px(340.))
+            .w(width)
             .h_full()
             .p_3()
             .gap_2()
@@ -203,11 +246,50 @@ impl PkiAdminApp {
             .overflow_y_scroll()
             .child(Label::new("详情").text_xs().text_color(rgb(p.muted)))
             .child(Label::new(title).text_sm().text_color(rgb(p.muted)))
-            .child(meta_rows(p, "details", meta.as_ref()))
+            .child(meta_rows(p, "details", meta.as_ref()));
+        if let Some(meta) = &meta {
+            details = details
+                .child(Label::new("签名值").text_xs().text_color(rgb(p.muted)))
+                .child(code_block(
+                    p,
+                    "details-signature",
+                    hex_lines(&meta.signature_hex, 16),
+                    self.scaled_height(0.38, 240., 700.).as_f32(),
+                ));
+            if !meta.custom_extensions.is_empty() {
+                let custom = meta
+                    .custom_extensions
+                    .iter()
+                    .map(|ext| {
+                        format!(
+                            "OID {}{}\n{}",
+                            ext.oid,
+                            if ext.critical { " [critical]" } else { "" },
+                            hex_lines(&ext.value_hex, 16)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                details = details
+                    .child(
+                        Label::new("自定义 OID / 其他扩展")
+                            .text_xs()
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(code_block(
+                        p,
+                        "details-custom-oids",
+                        custom,
+                        self.scaled_height(0.20, 140., 360.).as_f32(),
+                    ));
+            }
+        }
+        details
     }
 
     pub(crate) fn render_status(&self, _cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let p = self.palette();
+        let root_count = self.cas.iter().filter(|ca| ca.role == CaRole::Root).count();
         h_flex()
             .w_full()
             .gap_3()
@@ -217,11 +299,11 @@ impl PkiAdminApp {
             .border_t_1()
             .border_color(rgb(p.border))
             .child(
-                Label::new(if self.ca.is_some() {
-                    "CA：已就绪"
-                } else {
-                    "CA：未创建"
-                })
+                Label::new(format!(
+                    "根 CA：{} · 全部 CA：{}",
+                    root_count,
+                    self.cas.len()
+                ))
                 .text_xs()
                 .text_color(rgb(p.muted)),
             )

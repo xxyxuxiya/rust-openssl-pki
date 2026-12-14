@@ -21,18 +21,6 @@ impl PkiAdminApp {
         }
     }
 
-    fn db_form_password(&self, cx: &App) -> Result<Option<String>, String> {
-        if !self.db_kind.is_remote() {
-            return Ok(None);
-        }
-        let typed = input_value(&self.db_password, cx);
-        if !typed.is_empty() {
-            Ok(Some(typed))
-        } else {
-            config::load_password()
-        }
-    }
-
     pub(crate) fn set_db_kind(
         &mut self,
         kind: DbKind,
@@ -63,21 +51,30 @@ impl PkiAdminApp {
                 return;
             }
         }
-        let password = match self.db_form_password(cx) {
-            Ok(password) => password,
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
-            }
+        let typed = if config.kind.is_remote() {
+            input_value(&self.db_password, cx)
+        } else {
+            String::new()
         };
         if !self.begin_busy(cx, "测试数据库连接") {
             return;
         }
         let kind = config.kind;
-        let task = cx
-            .background_executor()
-            .spawn(async move { TemplateDb::test_connection(&config, password.as_deref()) });
+        let task = cx.background_executor().spawn(async move {
+            let password = if config.kind.is_remote() {
+                if !typed.is_empty() {
+                    Some(typed)
+                } else {
+                    match config::load_password() {
+                        Ok(password) => password,
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else {
+                None
+            };
+            TemplateDb::test_connection(&config, password.as_deref())
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _, cx| {
@@ -105,61 +102,53 @@ impl PkiAdminApp {
             }
         }
         let typed = input_value(&self.db_password, cx);
-        let password = if config.kind.is_remote() {
-            if !typed.is_empty() {
-                if let Err(error) = config::save_password(&typed) {
-                    self.status = error;
-                    cx.notify();
-                    return;
-                }
-                Some(typed)
-            } else {
-                match config::load_password() {
-                    Ok(Some(password)) => Some(password),
-                    Ok(None) => {
-                        self.status = "请输入数据库密码".to_owned();
-                        cx.notify();
-                        return;
-                    }
-                    Err(error) => {
-                        self.status = error;
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        if let Err(error) = config::save(&config) {
-            self.status = error;
-            cx.notify();
-            return;
-        }
         if !self.begin_busy(cx, "保存并重连数据库") {
             return;
         }
         let kind = config.kind;
         let label = kind.label();
-        let has_password = password.is_some();
         let task = cx.background_executor().spawn(async move {
+            let password = if kind.is_remote() {
+                if !typed.is_empty() {
+                    if let Err(error) = config::save_password(&typed) {
+                        return (None, Some(error));
+                    }
+                    Some(typed)
+                } else {
+                    match config::load_password() {
+                        Ok(Some(password)) => Some(password),
+                        Ok(None) => return (None, Some("请输入数据库密码".to_owned())),
+                        Err(error) => return (None, Some(error)),
+                    }
+                }
+            } else {
+                None
+            };
+            if let Err(error) = config::save(&config) {
+                return (None, Some(error));
+            }
+            let has_password = password.is_some();
             let db = TemplateDb::connect_with_fallback(config, password.as_deref());
             let list = db.list();
-            (db, list)
+            (Some((db, list, has_password)), None)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (db, list) = task.await;
+            let (outcome, error) = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
-                this.db = Arc::new(db);
                 this.busy = false;
-                this.db_kind = kind;
-                this.db_has_password = has_password;
-                this.apply_template_list(list);
-                this.refresh_state();
-                this.status = this
-                    .db_warning
-                    .clone()
-                    .unwrap_or_else(|| format!("已连接 {label}"));
+                if let Some(error) = error {
+                    this.status = error;
+                } else if let Some((db, list, has_password)) = outcome {
+                    this.db = Arc::new(db);
+                    this.db_kind = kind;
+                    this.db_has_password = has_password;
+                    this.apply_template_list(list);
+                    this.refresh_state();
+                    this.status = this
+                        .db_warning
+                        .clone()
+                        .unwrap_or_else(|| format!("已连接 {label}"));
+                }
                 cx.notify();
             });
         })
@@ -170,37 +159,38 @@ impl PkiAdminApp {
         if !self.ensure_idle(cx) {
             return;
         }
-        if let Err(error) = config::save(&DbConfig::default()) {
-            self.status = error;
-            cx.notify();
-            return;
-        }
-        let keyring_warning = config::delete_password().err();
         if !self.begin_busy(cx, "恢复 SQLite") {
             return;
         }
         let task = cx.background_executor().spawn(async move {
+            config::save(&DbConfig::default())?;
+            let keyring_warning = config::delete_password().err();
             let db = TemplateDb::connect_with_fallback(DbConfig::default(), None);
             let list = db.list();
-            (db, list)
+            Ok((keyring_warning, db, list))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (db, list) = task.await;
+            let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.db = Arc::new(db);
                 this.busy = false;
-                this.db_kind = DbKind::Sqlite;
-                this.db_has_password = false;
-                this.db_url
-                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-                this.db_password
-                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-                this.apply_template_list(list);
-                this.refresh_state();
-                this.status = keyring_warning
-                    .clone()
-                    .map(|error| format!("已恢复 SQLite（删除旧密码失败：{error}）"))
-                    .unwrap_or_else(|| "已恢复 SQLite".to_owned());
+                match result {
+                    Err(error) => this.status = error,
+                    Ok((keyring_warning, db, list)) => {
+                        this.db = Arc::new(db);
+                        this.db_kind = DbKind::Sqlite;
+                        this.db_has_password = false;
+                        this.db_url
+                            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                        this.db_password
+                            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                        this.apply_template_list(list);
+                        this.refresh_state();
+                        this.status = keyring_warning
+                            .clone()
+                            .map(|error| format!("已恢复 SQLite（删除旧密码失败：{error}）"))
+                            .unwrap_or_else(|| "已恢复 SQLite".to_owned());
+                    }
+                }
                 cx.notify();
             });
         })

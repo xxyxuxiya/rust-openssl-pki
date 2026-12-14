@@ -76,6 +76,7 @@ async fn open_pool(kind: DbKind, url: &str) -> Result<AnyPool, String> {
     install_default_drivers();
     let pool = AnyPoolOptions::new()
         .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
         .connect(url)
         .await
         .map_err(|e| format!("连接{}失败：{e}", kind.label()))?;
@@ -161,6 +162,11 @@ impl TemplateDb {
             error: None,
             warning: None,
         })
+    }
+
+    /// 启动时远程库占位：先用 SQLite 保证窗口立即可用，随后后台尝试远程连接。
+    pub fn connect_sqlite_stub(config: DbConfig) -> Self {
+        Self::fallback_sqlite(config, "正在连接远程数据库…".to_owned())
     }
 
     /// 仅测试连接，不创建 schema。

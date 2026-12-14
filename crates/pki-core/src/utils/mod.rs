@@ -10,3 +10,4 @@ pub mod p12;
 pub mod pem;
 pub mod serial;
 pub mod x509;
+pub(crate) mod x509_meta;

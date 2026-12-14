@@ -23,6 +23,7 @@ Thumbs.db
 # 运行时数据 / 日志
 *.log
 /data/
+/export/
 
 # SQLite 数据库文件
 *.db

@@ -384,78 +384,7 @@ pub fn self_signed_ca_ec(
     self_signed_ca(key, dn, days, path_len)
 }
 
-/// 证书元数据（对齐 `certificate` 表字段，便于入库与展示）。
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CertMetadata {
-    pub serial_hex: String,
-    pub subject_dn: String,
-    pub issuer_dn: String,
-    pub not_before_unix: i64,
-    pub not_after_unix: i64,
-    pub subject_cn: Option<String>,
-    pub subject_o: Option<String>,
-    pub subject_ou: Option<String>,
-    pub subject_c: Option<String>,
-    pub subject_email: Option<String>,
-    pub public_key_algorithm: Option<String>,
-    pub signature_algorithm: Option<String>,
-    pub is_ca: bool,
-    pub path_len: Option<u32>,
-    pub fingerprint_sha256: String,
-}
-
-/// 解析证书 DER，提取元数据。
-pub fn parse_cert_metadata(der: &[u8]) -> Result<CertMetadata, X509Error> {
-    let (_, cert) =
-        x509_parser::parse_x509_certificate(der).map_err(|e| X509Error::Parse(e.to_string()))?;
-
-    let subject = cert.subject();
-    let bc = cert.basic_constraints().ok().flatten();
-    let is_ca = bc.as_ref().map(|b| b.value.ca).unwrap_or(false);
-    let path_len = bc.as_ref().and_then(|b| b.value.path_len_constraint);
-
-    let meta = CertMetadata {
-        serial_hex: crate::utils::serial::to_hex(cert.raw_serial()),
-        subject_dn: subject.to_string(),
-        issuer_dn: cert.issuer().to_string(),
-        not_before_unix: cert.validity().not_before.to_datetime().unix_timestamp(),
-        not_after_unix: cert.validity().not_after.to_datetime().unix_timestamp(),
-        subject_cn: subject
-            .iter_common_name()
-            .next()
-            .and_then(|a| a.as_str().ok())
-            .map(str::to_owned),
-        subject_o: subject
-            .iter_organization()
-            .next()
-            .and_then(|a| a.as_str().ok())
-            .map(str::to_owned),
-        subject_ou: subject
-            .iter_organizational_unit()
-            .next()
-            .and_then(|a| a.as_str().ok())
-            .map(str::to_owned),
-        subject_c: subject
-            .iter_country()
-            .next()
-            .and_then(|a| a.as_str().ok())
-            .map(str::to_owned),
-        subject_email: subject
-            .iter_email()
-            .next()
-            .and_then(|a| a.as_str().ok())
-            .map(str::to_owned),
-        public_key_algorithm: Some(cert.public_key().algorithm.algorithm.to_id_string()),
-        signature_algorithm: Some(cert.signature_algorithm.algorithm.to_id_string()),
-        is_ca,
-        path_len,
-        fingerprint_sha256: crate::utils::digest::sha256_hex_upper(der),
-    };
-
-    Ok(meta)
-}
-
+pub use super::x509_meta::{parse_cert_metadata, CertExtensionInfo, CertMetadata};
 /// CSR 摘要信息。
 #[derive(Debug, Clone)]
 pub struct CsrInfo {
@@ -534,12 +463,13 @@ pub fn parse_csr(csr_pem: &str) -> Result<CsrInfo, X509Error> {
     })
 }
 
-/// 用 CA 私钥为 CSR 签发叶子证书，可指定 KeyUsage/EKU/SAN。
-pub fn issue_from_csr_with(
+fn issue_from_csr_params(
     ca_key: &PKey<Private>,
     ca_dn: &str,
     csr_pem: &str,
     days: u64,
+    ca: bool,
+    path_len: Option<u8>,
     options: &LeafOptions,
 ) -> Result<String, X509Error> {
     let req = X509Req::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
@@ -563,12 +493,35 @@ pub fn issue_from_csr_with(
         &leaf_key,
         ca_key,
         CertParams {
-            ca: false,
-            path_len: None,
+            ca,
+            path_len,
             days,
             options,
         },
     )
+}
+
+/// 用 CA 私钥为 CSR 签发叶子证书，可指定 KeyUsage/EKU/SAN。
+pub fn issue_from_csr_with(
+    ca_key: &PKey<Private>,
+    ca_dn: &str,
+    csr_pem: &str,
+    days: u64,
+    options: &LeafOptions,
+) -> Result<String, X509Error> {
+    issue_from_csr_params(ca_key, ca_dn, csr_pem, days, false, None, options)
+}
+
+/// 用父 CA 私钥为 CSR 签发子 CA 证书（BasicConstraints CA=true）。
+pub fn issue_ca_from_csr_with(
+    ca_key: &PKey<Private>,
+    ca_dn: &str,
+    csr_pem: &str,
+    days: u64,
+    path_len: Option<u8>,
+    options: &LeafOptions,
+) -> Result<String, X509Error> {
+    issue_from_csr_params(ca_key, ca_dn, csr_pem, days, true, path_len, options)
 }
 
 /// 用 CA（RSA 私钥）为 CSR 签发叶子证书（默认扩展），返回 PEM。
@@ -641,6 +594,19 @@ mod tests {
         assert!(cert.key_usage().ok().flatten().is_some());
         assert!(cert.extended_key_usage().ok().flatten().is_some());
         assert!(cert.subject_alternative_name().ok().flatten().is_some());
+        assert_eq!(meta.version, 3);
+        assert!(meta.key_usage.contains(&"DigitalSignature".to_owned()));
+        assert!(meta.key_usage.contains(&"KeyEncipherment".to_owned()));
+        assert!(meta.extended_key_usage.contains(&"ServerAuth".to_owned()));
+        assert!(meta.extended_key_usage.contains(&"ClientAuth".to_owned()));
+        assert!(meta
+            .subject_alt_names
+            .contains(&"DNS:api.example.com".to_owned()));
+        assert!(meta.subject_alt_names.contains(&"IP:127.0.0.1".to_owned()));
+        assert!(meta.ski.is_some());
+        assert!(meta.aki.is_some());
+        assert!(!meta.signature_hex.is_empty());
+        assert!(meta.signature_hex.chars().all(|ch| ch.is_ascii_hexdigit()));
     }
 
     #[test]

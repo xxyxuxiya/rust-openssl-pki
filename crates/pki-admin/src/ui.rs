@@ -17,7 +17,6 @@ pub(crate) struct Palette {
     pub(crate) border: u32,
     pub(crate) text: u32,
     pub(crate) muted: u32,
-    pub(crate) accent: u32,
     pub(crate) code_bg: u32,
 }
 
@@ -28,7 +27,6 @@ pub(crate) const LIGHT_PALETTE: Palette = Palette {
     border: 0xd5dae1,
     text: 0x1f2328,
     muted: 0x667085,
-    accent: 0x1f6feb,
     code_bg: 0xf6f8fa,
 };
 
@@ -39,7 +37,6 @@ pub(crate) const DARK_PALETTE: Palette = Palette {
     border: 0x3a3d42,
     text: 0xd7d9de,
     muted: 0x8b909a,
-    accent: 0x4c9aff,
     code_bg: 0x2d3035,
 };
 
@@ -185,6 +182,38 @@ pub(crate) fn form_row(
         .child(div().flex_1().child(input))
 }
 
+pub(crate) fn hex_lines(hex_text: &str, bytes_per_line: usize) -> String {
+    let chars = bytes_per_line * 2;
+    hex_text
+        .as_bytes()
+        .chunks(chars)
+        .map(|chunk| {
+            chunk
+                .chunks(2)
+                .map(|pair| String::from_utf8_lossy(pair).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn list_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "（无）".to_owned()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn list_or_none_lines(values: &[String]) -> String {
+    if values.is_empty() {
+        "（无）".to_owned()
+    } else {
+        values.join("\n")
+    }
+}
+
 pub(crate) fn meta_rows(
     p: Palette,
     prefix: &str,
@@ -192,12 +221,15 @@ pub(crate) fn meta_rows(
 ) -> impl IntoElement + 'static {
     let rows: Vec<(&str, String)> = match meta {
         Some(meta) => vec![
+            ("版本", format!("v{}", meta.version)),
             ("主体", meta.subject_dn.clone()),
             ("颁发者", meta.issuer_dn.clone()),
             ("序列号", meta.serial_hex.clone()),
             ("CN", meta.subject_cn.clone().unwrap_or_default()),
             ("O", meta.subject_o.clone().unwrap_or_default()),
+            ("OU", meta.subject_ou.clone().unwrap_or_default()),
             ("C", meta.subject_c.clone().unwrap_or_default()),
+            ("Email", meta.subject_email.clone().unwrap_or_default()),
             (
                 "公钥算法",
                 meta.public_key_algorithm.clone().unwrap_or_default(),
@@ -213,17 +245,43 @@ pub(crate) fn meta_rows(
             ),
             ("生效(unix)", meta.not_before_unix.to_string()),
             ("失效(unix)", meta.not_after_unix.to_string()),
-            ("指纹 SHA256", meta.fingerprint_sha256.clone()),
+            ("指纹 SHA256", hex_lines(&meta.fingerprint_sha256, 8)),
+            (
+                "SKI",
+                meta.ski
+                    .as_deref()
+                    .map(|value| hex_lines(value, 8))
+                    .unwrap_or_else(|| "（无）".to_owned()),
+            ),
+            (
+                "AKI",
+                meta.aki
+                    .as_deref()
+                    .map(|value| hex_lines(value, 8))
+                    .unwrap_or_else(|| "（无）".to_owned()),
+            ),
+            ("KeyUsage", list_or_none(&meta.key_usage)),
+            ("EKU", list_or_none(&meta.extended_key_usage)),
+            ("SAN", list_or_none_lines(&meta.subject_alt_names)),
+            ("OCSP", list_or_none_lines(&meta.ocsp_urls)),
+            ("CA Issuers", list_or_none_lines(&meta.ca_issuer_urls)),
+            ("CRL", list_or_none_lines(&meta.crl_urls)),
         ],
         None => vec![("（无元数据）", String::new())],
     };
     v_flex().gap_1().children(
         rows.into_iter()
+            .filter(|(_, value)| {
+                let trimmed = value.trim();
+                !trimmed.is_empty() && trimmed != "（无）"
+            })
             .enumerate()
             .map(move |(index, (key, value))| {
                 let prefix = prefix.to_owned();
+                let value_prefix = prefix.clone();
                 h_flex()
                     .gap_2()
+                    .items_start()
                     .child(
                         Label::new(key.to_owned())
                             .id(SharedString::from(format!("{prefix}-key-{index}")))
@@ -232,10 +290,17 @@ pub(crate) fn meta_rows(
                             .text_color(rgb(p.muted)),
                     )
                     .child(
-                        Label::new(value)
-                            .id(SharedString::from(format!("{prefix}-value-{index}")))
-                            .text_xs()
-                            .flex_1(),
+                        v_flex()
+                            .flex_1()
+                            .gap_0()
+                            .children(value.lines().enumerate().map(move |(line_index, line)| {
+                                Label::new(line.to_owned())
+                                    .id(SharedString::from(format!(
+                                        "{value_prefix}-value-{index}-{line_index}"
+                                    )))
+                                    .text_xs()
+                                    .flex_1()
+                            })),
                     )
             }),
     )
@@ -245,7 +310,7 @@ pub(crate) fn code_block(
     p: Palette,
     id: &'static str,
     text: String,
-    max_height: f32,
+    height: f32,
 ) -> impl IntoElement + 'static {
     v_flex()
         .id(id)
@@ -255,7 +320,33 @@ pub(crate) fn code_block(
         .border_1()
         .border_color(rgb(p.border))
         .rounded_md()
-        .max_h(px(max_height))
+        .h(px(height))
+        .overflow_y_scroll()
+        .children(text.lines().enumerate().map(move |(index, line)| {
+            Label::new(line.to_owned())
+                .id(SharedString::from(format!("{id}-line-{index}")))
+                .text_xs()
+                .text_color(rgb(p.text))
+        }))
+}
+
+/// 弹性代码块：填满剩余高度，随窗口缩放自动变大/缩小。
+pub(crate) fn code_block_fill(
+    p: Palette,
+    id: &'static str,
+    text: String,
+    min_height: f32,
+) -> impl IntoElement + 'static {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_h(px(min_height))
+        .p_2()
+        .gap_0()
+        .bg(rgb(p.code_bg))
+        .border_1()
+        .border_color(rgb(p.border))
+        .rounded_md()
         .overflow_y_scroll()
         .children(text.lines().enumerate().map(move |(index, line)| {
             Label::new(line.to_owned())

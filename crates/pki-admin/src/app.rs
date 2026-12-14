@@ -1,5 +1,6 @@
 //! 应用状态、模板表单与后台操作。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -8,20 +9,16 @@ use gpui_kit::*;
 
 use crate::config::{self, DbKind};
 use crate::db::TemplateDb;
-use crate::state::{
-    parse_alg, AdminState, ApplyResult, CaInfo, IssuedInfo, LeafOptionsDto, TemplateDto,
-    TemplateInputsDto,
-};
+use crate::state::{AdminState, CaInfo, CaRole, IssuedInfo, TemplateDto};
 use crate::ui::{
-    input_value, make_input, make_textarea, parse_oid_lines, parse_opt_u8, parse_u64, split_csv,
-    textarea_value, Palette, DARK_PALETTE, EKU_LIST, KU_LIST, LIGHT_PALETTE,
+    make_input, make_textarea, Palette, DARK_PALETTE, EKU_LIST, KU_LIST, LIGHT_PALETTE,
 };
-use pki_core::template;
 use pki_core::utils::x509::CertMetadata;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
     Overview,
+    Tree,
     Issue,
     Templates,
     Ca,
@@ -32,14 +29,16 @@ impl Tab {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Overview => "概览",
+            Self::Tree => "证书链",
             Self::Issue => "签发证书",
             Self::Templates => "模板",
             Self::Ca => "CA 管理",
             Self::Settings => "设置",
         }
     }
-    pub(crate) const ALL: [Tab; 5] = [
+    pub(crate) const ALL: [Tab; 6] = [
         Tab::Overview,
+        Tab::Tree,
         Tab::Issue,
         Tab::Templates,
         Tab::Ca,
@@ -116,11 +115,20 @@ pub(crate) struct PkiAdminApp {
     pub(crate) details_open: bool,
     pub(crate) status: String,
     pub(crate) selected: Option<String>,
+    pub(crate) selected_root: Option<String>,
+    pub(crate) chain_unchecked: HashSet<String>,
+    pub(crate) creating_root: bool,
+    pub(crate) viewport_width: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) chain_dir: Entity<InputState>,
     pub(crate) busy: bool,
     pub(crate) admin: AdminState,
     pub(crate) db: Arc<TemplateDb>,
-    pub(crate) ca: Option<CaInfo>,
+    pub(crate) cas: Vec<CaInfo>,
     pub(crate) issued: Vec<IssuedInfo>,
+    pub(crate) ca_role: CaRole,
+    pub(crate) ca_parent: Option<String>,
+    pub(crate) issue_parent: Option<String>,
     pub(crate) leaf_alg: Option<String>,
     pub(crate) db_error: Option<String>,
     pub(crate) db_warning: Option<String>,
@@ -128,6 +136,7 @@ pub(crate) struct PkiAdminApp {
     pub(crate) db_url: Entity<InputState>,
     pub(crate) db_password: Entity<InputState>,
     pub(crate) db_has_password: bool,
+    pub(crate) db_startup_started: bool,
     pub(crate) ca_alg: String,
     pub(crate) ca_dn: Entity<InputState>,
     pub(crate) ca_days: Entity<InputState>,
@@ -169,10 +178,13 @@ impl PkiAdminApp {
             .map(|kind| ((*kind).to_owned(), *kind == "ServerAuth"))
             .collect();
 
-        let db = TemplateDb::connect();
+        let startup_config = config::load().unwrap_or_default();
+        let db = if startup_config.kind.is_remote() {
+            TemplateDb::connect_sqlite_stub(startup_config)
+        } else {
+            TemplateDb::connect()
+        };
         let db_config = db.config().clone();
-        let db_has_password =
-            db_config.kind.is_remote() && config::load_password().ok().flatten().is_some();
         let db_url_value = if db_config.url.is_empty() {
             db_config.kind.default_url().to_owned()
         } else {
@@ -185,22 +197,32 @@ impl PkiAdminApp {
             details_open: true,
             status: "就绪".to_owned(),
             selected: None,
+            selected_root: None,
+            chain_unchecked: HashSet::new(),
+            creating_root: false,
+            viewport_width: 1400.0,
+            viewport_height: 900.0,
+            chain_dir: make_input(window, cx, "export", false),
             busy: false,
             admin: AdminState::default(),
             db: Arc::new(db),
-            ca: None,
+            cas: Vec::new(),
             issued: Vec::new(),
+            ca_role: CaRole::Root,
+            ca_parent: None,
+            issue_parent: None,
             leaf_alg: None,
             db_error: None,
             db_warning: None,
             db_kind: db_config.kind,
             db_url: make_input(window, cx, &db_url_value, false),
             db_password: make_input(window, cx, "", true),
-            db_has_password,
+            db_has_password: false,
+            db_startup_started: false,
             ca_alg: "Rsa2048".to_owned(),
             ca_dn: make_input(window, cx, "CN=Demo Root CA,O=Demo,C=CN", false),
             ca_days: make_input(window, cx, "3650", false),
-            ca_path_len: make_input(window, cx, "1", false),
+            ca_path_len: make_input(window, cx, "", false),
             leaf_alg_choice: "Rsa2048".to_owned(),
             leaf_dn: make_input(window, cx, "CN=server.example.com,O=Demo,C=CN", false),
             leaf_days: make_input(window, cx, "365", false),
@@ -229,6 +251,10 @@ impl PkiAdminApp {
         app
     }
 
+    pub(crate) fn scaled_height(&self, ratio: f32, min: f32, max: f32) -> Pixels {
+        px((self.viewport_height * ratio).clamp(min, max))
+    }
+
     pub(crate) fn palette(&self) -> Palette {
         if self.dark {
             DARK_PALETTE
@@ -252,11 +278,69 @@ impl PkiAdminApp {
     }
 
     pub(crate) fn refresh_state(&mut self) {
-        self.ca = self.admin.ca_info();
+        self.cas = self.admin.ca_infos();
         self.issued = self.admin.issued_infos();
         self.leaf_alg = self.admin.leaf_key_algorithm();
         self.db_error = self.db.error.clone();
         self.db_warning = self.db.warning.clone();
+        let root = self
+            .cas
+            .iter()
+            .find(|ca| ca.role == CaRole::Root)
+            .map(|ca| ca.serial.clone());
+        if root.is_none() {
+            self.ca_role = CaRole::Root;
+            self.ca_parent = None;
+        } else {
+            self.creating_root = false;
+            if self.ca_role == CaRole::Root {
+                self.ca_role = CaRole::Policy;
+            }
+            if let Some(selected) = self.selected.clone() {
+                if let Some(root_serial) = self.root_of(&selected) {
+                    self.selected_root = Some(root_serial);
+                }
+            }
+        }
+        if let Some(selected) = &self.selected_root {
+            if !self.cas.iter().any(|ca| &ca.serial == selected) {
+                self.selected_root = None;
+            }
+        }
+        if let Some(parent) = &self.ca_parent {
+            let role = self.ca_role;
+            if !self
+                .cas
+                .iter()
+                .any(|ca| &ca.serial == parent && ca.online && ca.role.next_roles().contains(&role))
+            {
+                self.ca_parent = None;
+            }
+        }
+        if self.ca_parent.is_none() {
+            let role = self.ca_role;
+            self.ca_parent = self
+                .cas
+                .iter()
+                .find(|ca| ca.online && ca.role.next_roles().contains(&role))
+                .map(|ca| ca.serial.clone());
+        }
+        if let Some(parent) = &self.issue_parent {
+            if !self
+                .cas
+                .iter()
+                .any(|ca| &ca.serial == parent && ca.role.can_sign_leaf() && ca.online)
+            {
+                self.issue_parent = None;
+            }
+        }
+        if self.issue_parent.is_none() {
+            self.issue_parent = self
+                .cas
+                .iter()
+                .find(|ca| ca.role.can_sign_leaf() && ca.online)
+                .map(|ca| ca.serial.clone());
+        }
     }
 
     pub(crate) fn refresh_templates(&mut self) {
@@ -332,445 +416,69 @@ impl PkiAdminApp {
     }
 
     /// 把模板数据库操作移到后台线程，完成后回写列表/表单。
-    pub(crate) fn spawn_db_task<T, F, A>(
-        &mut self,
-        cx: &mut Context<Self>,
-        window: &Window,
-        label: &str,
-        work: F,
-        apply: A,
-    ) where
-        T: Send + 'static,
-        F: FnOnce(Arc<TemplateDb>) -> T + Send + 'static,
-        A: FnOnce(&mut Self, &mut Window, &mut Context<Self>, T) + 'static,
-    {
-        if !self.begin_busy(cx, label) {
-            return;
-        }
-        let db = self.db.clone();
-        let task = cx.background_executor().spawn(async move { work(db) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                apply(this, window, cx, result);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn template_from_form(&self, cx: &App) -> TemplateDto {
-        TemplateDto {
-            name: input_value(&self.tpl_form.name, cx).trim().to_owned(),
-            fixed_dn: input_value(&self.tpl_form.fixed_dn, cx),
-            variable_dn: split_csv(&input_value(&self.tpl_form.variable_dn, cx)),
-            validity_days: input_value(&self.tpl_form.validity_days, cx)
-                .trim()
-                .parse()
-                .unwrap_or(0),
-            variable_validity: self.tpl_form.variable_validity,
-            key_usage: split_csv(&input_value(&self.tpl_form.key_usage, cx)),
-            eku: split_csv(&input_value(&self.tpl_form.eku, cx)),
-            san_dns: split_csv(&input_value(&self.tpl_form.san_dns, cx)),
-            variable_san: self.tpl_form.variable_san,
-            custom_oids: parse_oid_lines(&textarea_value(&self.tpl_form.custom_oids, cx)),
-        }
-    }
-
-    pub(crate) fn do_create_ca(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dn = input_value(&self.ca_dn, cx);
-        let days = parse_u64(&input_value(&self.ca_days, cx), 3650);
-        let path_len = parse_opt_u8(&input_value(&self.ca_path_len, cx));
-        let alg = match parse_alg(&self.ca_alg) {
-            Ok(alg) => alg,
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
+    fn root_of(&self, serial: &str) -> Option<String> {
+        let mut current = Some(serial.to_owned());
+        while let Some(id) = current {
+            let ca = self.cas.iter().find(|ca| ca.serial == id)?;
+            if ca.role == CaRole::Root {
+                return Some(ca.serial.clone());
             }
-        };
-        self.spawn_admin_task(
-            cx,
-            window,
-            "创建 CA",
-            move |admin| admin.create_ca(alg, &dn, days, path_len),
-            |this, _, _, result| match result {
-                Ok(ca) => {
-                    this.selected = Some("ca".to_owned());
-                    this.status = format!("已创建 CA：{}", ca.dn);
-                }
-                Err(error) => this.status = format!("创建 CA 失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_generate_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let alg = match parse_alg(&self.leaf_alg_choice) {
-            Ok(alg) => alg,
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
-            }
-        };
-        self.spawn_admin_task(
-            cx,
-            window,
-            "生成密钥",
-            move |admin| admin.generate_key(alg),
-            |this, _, _, result| match result {
-                Ok(label) => this.status = format!("已生成 {label} 私钥"),
-                Err(error) => this.status = format!("生成密钥失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_generate_csr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ensure_idle(cx) {
-            return;
+            current = ca.parent.clone();
         }
-        let dn = input_value(&self.leaf_dn, cx);
-        match self.admin.generate_csr(&dn) {
-            Ok(csr) => {
-                self.csr
-                    .update(cx, |state, cx| state.set_value(csr, window, cx));
-                self.status = "已生成 CSR".to_owned();
-            }
-            Err(error) => self.status = format!("生成 CSR 失败：{error}"),
-        }
-        cx.notify();
+        None
     }
 
-    pub(crate) fn do_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let csr = textarea_value(&self.csr, cx);
-        let days = parse_u64(&input_value(&self.leaf_days, cx), 365);
-        let options = LeafOptionsDto {
-            key_usage: self
-                .ku
-                .iter()
-                .filter(|(_, on)| *on)
-                .map(|(kind, _)| kind.clone())
-                .collect(),
-            eku: self
-                .eku
-                .iter()
-                .filter(|(_, on)| *on)
-                .map(|(kind, _)| kind.clone())
-                .collect(),
-            san_dns: split_csv(&input_value(&self.san_dns, cx)),
-            san_ips: split_csv(&input_value(&self.san_ips, cx)),
-        };
-        let options = match options.into_leaf_options() {
-            Ok(options) => options,
-            Err(error) => {
-                self.status = error;
-                cx.notify();
-                return;
-            }
-        };
-        self.spawn_admin_task(
-            cx,
-            window,
-            "签发证书",
-            move |admin| admin.issue(&csr, days, &options),
-            |this, _, _, result| match result {
-                Ok(issued) => {
-                    this.selected = Some(issued.serial.clone());
-                    this.status = format!("已签发：{}", issued.subject);
-                }
-                Err(error) => this.status = format!("签发失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_export_p12(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let serial = self
-            .selected
-            .clone()
-            .filter(|value| value != "ca")
-            .or_else(|| self.issued.last().map(|cert| cert.serial.clone()));
-        let Some(serial) = serial else {
-            self.status = "没有可导出的证书".to_owned();
-            cx.notify();
-            return;
-        };
-        let password = input_value(&self.p12_password, cx);
-        let alias = input_value(&self.p12_alias, cx);
-        let dir = input_value(&self.p12_dir, cx);
-        self.spawn_admin_task(
-            cx,
-            window,
-            "导出 P12",
-            move |admin| admin.export_p12(&serial, &password, &alias, &dir),
-            |this, _, _, result| match result {
-                Ok(result) => {
-                    this.status = format!("已导出：{}（{} 字节）", result.path, result.size)
-                }
-                Err(error) => this.status = format!("导出 P12 失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_template_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_db_task(
-            cx,
-            window,
-            "初始化模板表",
-            |db| {
-                let init_result = db.ensure_table();
-                let rows = db.list();
-                (init_result, rows)
-            },
-            |this, _, _, (init_result, rows)| {
-                this.apply_template_list(rows);
-                this.status = match init_result {
-                    Ok(()) => "模板表已就绪".to_owned(),
-                    Err(error) => format!("初始化失败：{error}"),
-                };
-            },
-        );
-    }
-
-    pub(crate) fn do_template_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.spawn_db_task(
-            cx,
-            window,
-            "刷新模板",
-            |db| db.list(),
-            |this, _, _, rows| {
-                this.apply_template_list(rows);
-                this.status = format!("共 {} 个模板", this.tpl_names.len());
-            },
-        );
-    }
-
-    pub(crate) fn do_template_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = format!("template-{}", self.tpl_names.len() + 1);
-        self.tpl_form = TplForm::new(window, cx, &name);
-        self.tpl_preview.clear();
-        self.status = "已新建空白模板（填写后保存）".to_owned();
-        cx.notify();
-    }
-
-    pub(crate) fn do_template_load(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        name: &str,
-    ) {
-        let name = name.to_owned();
-        let label = name.clone();
-        self.spawn_db_task(
-            cx,
-            window,
-            "加载模板",
-            move |db| db.get(&name),
-            move |this, window, cx, result| match result {
-                Ok(Some(asn1)) => match template::from_asn1(&asn1) {
-                    Ok(template) => {
-                        let dto = TemplateDto::from_template(template);
-                        this.tpl_form = TplForm::from_dto(window, cx, &dto);
-                        this.tpl_preview = template::to_asn1(&dto.into_template());
-                        this.status = format!("已加载 {label}");
-                    }
-                    Err(error) => this.status = format!("解析失败：{error}"),
-                },
-                Ok(None) => this.status = "模板不存在".to_owned(),
-                Err(error) => this.status = format!("读取失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_template_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dto = self.template_from_form(cx);
-        if dto.name.trim().is_empty() {
-            self.status = "模板名不能为空".to_owned();
-            cx.notify();
-            return;
-        }
-        let name = dto.name.clone();
-        let work_name = name.clone();
-        let asn1 = template::to_asn1(&dto.into_template());
-        let preview = asn1.clone();
-        self.spawn_db_task(
-            cx,
-            window,
-            "保存模板",
-            move |db| {
-                let saved = db.save(&work_name, &asn1);
-                let rows = db.list();
-                (saved, rows)
-            },
-            move |this, _, _, (saved, rows)| {
-                this.apply_template_list(rows);
-                match saved {
-                    Ok(()) => {
-                        this.status = format!("已保存模板 {name}");
-                        this.tpl_preview = preview;
-                    }
-                    Err(error) => this.status = format!("保存失败：{error}"),
-                }
-            },
-        );
-    }
-
-    pub(crate) fn do_template_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = input_value(&self.tpl_form.name, cx);
-        if name.trim().is_empty() {
-            self.status = "请先选择模板".to_owned();
-            cx.notify();
-            return;
-        }
-        let name_for_work = name.clone();
-        self.spawn_db_task(
-            cx,
-            window,
-            "删除模板",
-            move |db| {
-                let deleted = db.delete(&name_for_work);
-                let rows = db.list();
-                (deleted, rows)
-            },
-            move |this, window, cx, (deleted, rows)| {
-                this.apply_template_list(rows);
-                match deleted {
-                    Ok(()) => {
-                        this.tpl_form = TplForm::new(
-                            window,
-                            cx,
-                            &format!("template-{}", this.tpl_names.len() + 1),
-                        );
-                        this.tpl_preview.clear();
-                        this.status = format!("已删除 {name}");
-                    }
-                    Err(error) => this.status = format!("删除失败：{error}"),
-                }
-            },
-        );
-    }
-
-    pub(crate) fn do_template_preview(&mut self, cx: &mut Context<Self>) {
-        let dto = self.template_from_form(cx);
-        self.tpl_preview = template::to_asn1(&dto.into_template());
-        cx.notify();
-    }
-
-    pub(crate) fn do_select_issue_template(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        name: &str,
-    ) {
-        let name = name.to_owned();
-        let label = name.clone();
-        self.spawn_db_task(
-            cx,
-            window,
-            "加载签发模板",
-            move |db| db.get(&name),
-            move |this, window, cx, result| match result {
-                Ok(Some(asn1)) => match template::from_asn1(&asn1) {
-                    Ok(template) => {
-                        let dto = TemplateDto::from_template(template);
-                        this.tpl_dn_inputs = dto
-                            .variable_dn
-                            .iter()
-                            .map(|_| make_input(window, cx, "", false))
-                            .collect();
-                        this.tpl_oid_inputs = dto
-                            .custom_oids
-                            .iter()
-                            .filter(|oid| oid.variable)
-                            .map(|_| make_input(window, cx, "", false))
-                            .collect();
-                        this.tpl_validity_input =
-                            make_input(window, cx, &dto.validity_days.to_string(), false);
-                        this.tpl_san_input = make_input(window, cx, "", false);
-                        this.tpl_issue = Some(dto);
-                        this.status = format!("已加载模板 {label}");
-                    }
-                    Err(error) => this.status = format!("解析失败：{error}"),
-                },
-                Ok(None) => this.status = "模板不存在".to_owned(),
-                Err(error) => this.status = format!("读取失败：{error}"),
-            },
-        );
-    }
-
-    pub(crate) fn do_apply_template(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        csr_only: bool,
-    ) {
-        let Some(tpl) = self.tpl_issue.clone() else {
-            self.status = "请先选择模板".to_owned();
-            cx.notify();
-            return;
-        };
-        let dn_values = self
-            .tpl_dn_inputs
-            .iter()
-            .map(|input| input_value(input, cx))
-            .collect();
-        let oid_values = self
-            .tpl_oid_inputs
-            .iter()
-            .map(|input| input_value(input, cx))
-            .collect();
-        let validity_days = if tpl.variable_validity {
-            input_value(&self.tpl_validity_input, cx)
-                .trim()
-                .parse()
-                .ok()
-        } else {
-            None
-        };
-        let san_dns = if tpl.variable_san {
-            split_csv(&input_value(&self.tpl_san_input, cx))
-        } else {
-            Vec::new()
-        };
-        let inputs = TemplateInputsDto {
-            dn_values,
-            validity_days,
-            san_dns,
-            custom_oid_values: oid_values,
-        };
-        let template = tpl.into_template();
-        let inputs = inputs.into_inputs();
-        self.spawn_admin_task(
-            cx,
-            window,
-            "按模板签发",
-            move |admin| admin.apply_template(&template, &inputs, csr_only),
-            |this, window, cx, result| match result {
-                Ok(ApplyResult {
-                    csr_pem, issued, ..
-                }) => {
-                    this.csr
-                        .update(cx, |state, cx| state.set_value(csr_pem, window, cx));
-                    if let Some(issued) = issued {
-                        this.selected = Some(issued.serial.clone());
-                        this.status = format!("已按模板签发：{}", issued.subject);
-                    } else {
-                        this.status = "已按模板生成 CSR".to_owned();
-                    }
-                }
-                Err(error) => this.status = format!("模板签发失败：{error}"),
-            },
-        );
+    pub(crate) fn select_ca(&mut self, serial: &str) {
+        self.selected_root = self.root_of(serial);
+        self.select_cert(serial);
     }
 
     pub(crate) fn selected_meta(&self) -> Option<&CertMetadata> {
-        if self.selected.as_deref() == Some("ca") {
-            return self.ca.as_ref().and_then(|ca| ca.meta.as_ref());
-        }
         let serial = self.selected.as_deref()?;
+        self.cas
+            .iter()
+            .find(|ca| ca.serial == serial)
+            .and_then(|ca| ca.meta.as_ref())
+            .or_else(|| {
+                self.issued
+                    .iter()
+                    .find(|cert| cert.serial == serial)
+                    .and_then(|cert| cert.meta.as_ref())
+            })
+    }
+
+    pub(crate) fn selected_title(&self) -> String {
+        let Some(serial) = self.selected.as_deref() else {
+            return "未选择任何对象".to_owned();
+        };
+        if let Some(ca) = self.cas.iter().find(|ca| ca.serial == serial) {
+            return format!("{} · {}", ca.role.label(), ca.dn);
+        }
         self.issued
             .iter()
             .find(|cert| cert.serial == serial)
-            .and_then(|cert| cert.meta.as_ref())
+            .map(|cert| cert.subject.clone())
+            .unwrap_or_else(|| serial.to_owned())
+    }
+
+    pub(crate) fn begin_create_root(&mut self, cx: &mut Context<Self>) {
+        if self.cas.iter().any(|ca| ca.role == CaRole::Root) {
+            return;
+        }
+        self.creating_root = true;
+        self.ca_role = CaRole::Root;
+        self.ca_parent = None;
+        self.tab = Tab::Ca;
+        cx.notify();
+    }
+
+    pub(crate) fn select_root(&mut self, serial: &str) {
+        self.selected_root = Some(serial.to_owned());
+        self.select_cert(serial);
+    }
+
+    pub(crate) fn select_cert(&mut self, serial: &str) {
+        self.selected = Some(serial.to_owned());
+        self.chain_unchecked.clear();
     }
 }

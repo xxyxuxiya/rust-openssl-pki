@@ -3,11 +3,16 @@ use crate::prelude::*;
 impl PkiAdminApp {
     pub(crate) fn render_overview(&self, _cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let p = self.palette();
-        let ca_text = self
-            .ca
-            .as_ref()
-            .map(|ca| ca.dn.clone())
-            .unwrap_or_else(|| "未创建".to_owned());
+        let roots: Vec<&CaInfo> = self
+            .cas
+            .iter()
+            .filter(|ca| ca.role == CaRole::Root)
+            .collect();
+        let ca_text = if roots.is_empty() {
+            "未创建".to_owned()
+        } else {
+            format!("{} 根", roots.len())
+        };
         let leaf_text = self
             .leaf_alg
             .as_ref()
@@ -19,6 +24,7 @@ impl PkiAdminApp {
             "已配置"
         };
         v_flex()
+            .w_full()
             .gap_3()
             .child(Label::new("概览").text_2xl().font_bold())
             .child(
