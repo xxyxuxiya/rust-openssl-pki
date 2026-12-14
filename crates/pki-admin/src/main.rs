@@ -8,6 +8,7 @@ mod app;
 mod config;
 mod db;
 mod db_settings;
+mod ops;
 mod prelude;
 mod state;
 mod ui;

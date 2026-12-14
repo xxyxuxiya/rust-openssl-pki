@@ -4,12 +4,15 @@ impl PkiAdminApp {
     pub(crate) fn render_templates(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let p = self.palette();
         v_flex()
+            .w_full()
+            .h_full()
+            .min_h(px(0.))
             .gap_3()
             .child(Label::new("签发模板").text_2xl().font_bold())
             .child(self.render_templates_panel(cx))
             .child(self.render_templates_form(cx))
             .child(Label::new("ASN.1 结构预览").text_lg().font_bold())
-            .child(code_block(
+            .child(code_block_fill(
                 p,
                 "tpl-preview",
                 if self.tpl_preview.is_empty() {
@@ -17,7 +20,7 @@ impl PkiAdminApp {
                 } else {
                     self.tpl_preview.clone()
                 },
-                320.,
+                120.,
             ))
     }
 
@@ -180,7 +183,7 @@ impl PkiAdminApp {
             )
             .child(
                 Textarea::new(&self.tpl_form.custom_oids)
-                    .h(px(80.))
+                    .h(self.scaled_height(0.10, 80., 220.))
                     .w_full(),
             )
     }

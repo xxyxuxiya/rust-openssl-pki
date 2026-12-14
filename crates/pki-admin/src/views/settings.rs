@@ -4,6 +4,7 @@ use crate::prelude::*;
 impl PkiAdminApp {
     pub(crate) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         v_flex()
+            .w_full()
             .gap_3()
             .child(Label::new("设置").text_2xl().font_bold())
             .child(self.render_settings_db_panel(cx))
@@ -132,17 +133,6 @@ impl PkiAdminApp {
             .border_1()
             .border_color(rgb(p.border))
             .rounded_md()
-            .child(
-                h_flex().gap_2().items_center().child(
-                    Button::new("settings-theme")
-                        .label(if self.dark {
-                            "☀ 切换到浅色"
-                        } else {
-                            "🌙 切换到深色"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-                ),
-            )
             .child(form_row(
                 p,
                 "settings-dir",

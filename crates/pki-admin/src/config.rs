@@ -81,8 +81,7 @@ fn keyring_entry() -> Result<keyring::Entry, String> {
 }
 
 fn is_missing(err: &keyring::Error) -> bool {
-    let msg = err.to_string().to_lowercase();
-    msg.contains("no entry") || msg.contains("no matching") || msg.contains("not found")
+    matches!(err, keyring::Error::NoEntry)
 }
 
 pub fn load_password() -> Result<Option<String>, String> {
@@ -111,6 +110,17 @@ pub fn delete_password() -> Result<(), String> {
 
 /// 校验 URL 与数据库类型是否匹配；URL 中不应包含密码。
 pub fn validate_url(kind: DbKind, url: &str) -> Result<(), String> {
+    if kind == DbKind::Sqlite {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let parsed = url::Url::parse(trimmed).map_err(|e| format!("连接 URL 无效：{e}"))?;
+        if parsed.scheme() != "sqlite" {
+            return Err("SQLite 的连接 URL scheme 应为 sqlite".to_owned());
+        }
+        return Ok(());
+    }
     let parsed = url::Url::parse(url).map_err(|e| format!("连接 URL 无效：{e}"))?;
     let scheme = parsed.scheme();
     let scheme_ok = match kind {
@@ -193,5 +203,12 @@ mod tests {
         assert!(validate_url(DbKind::Mysql, "postgres://u@h/db").is_err());
         assert!(validate_url(DbKind::Postgres, "postgres://u:p@h/db").is_err());
         assert!(validate_url(DbKind::Postgres, "postgres://u@h/").is_err());
+    }
+
+    #[test]
+    fn validate_sqlite_url() {
+        assert!(validate_url(DbKind::Sqlite, "").is_ok());
+        assert!(validate_url(DbKind::Sqlite, "sqlite://pki.db").is_ok());
+        assert!(validate_url(DbKind::Sqlite, "postgres://u@h/db").is_err());
     }
 }

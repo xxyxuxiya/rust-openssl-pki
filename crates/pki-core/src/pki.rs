@@ -137,6 +137,19 @@ pub fn issue(
         .map_err(|e| e.to_string())
 }
 
+/// 用父 CA 私钥为 CSR 签发子 CA 证书（BasicConstraints CA=true）。
+pub fn issue_ca(
+    ca_key: &LocalKey,
+    ca_dn: &str,
+    csr_pem: &str,
+    days: u64,
+    path_len: Option<u8>,
+    options: &LeafOptions,
+) -> Result<String, String> {
+    x509::issue_ca_from_csr_with(ca_key.pkey(), ca_dn, csr_pem, days, path_len, options)
+        .map_err(|e| e.to_string())
+}
+
 /// 导出 PKCS#12（DER 字节），口令由调用方外部传入。
 pub fn export_p12(
     key: &LocalKey,

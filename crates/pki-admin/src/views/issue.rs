@@ -3,10 +3,58 @@ use crate::prelude::*;
 impl PkiAdminApp {
     pub(crate) fn render_issue(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         v_flex()
+            .w_full()
             .gap_3()
             .child(Label::new("签发证书").text_2xl().font_bold())
+            .child(self.render_issue_parent_row(cx))
             .child(self.render_issue_template_panel(cx))
             .child(self.render_issue_manual_panel(cx))
+    }
+
+    fn render_issue_parent_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette();
+        let eligible: Vec<&CaInfo> = self
+            .cas
+            .iter()
+            .filter(|ca| ca.role.can_sign_leaf() && ca.online)
+            .collect();
+        if eligible.is_empty() {
+            let has_offline = self
+                .cas
+                .iter()
+                .any(|ca| ca.role.can_sign_leaf() && !ca.online);
+            let message = if has_offline {
+                "Issuing / Intermediate CA 均处于离线状态，请先在 CA 管理中设为在线。"
+            } else {
+                "请先在「CA 管理」创建 Issuing CA 或 Intermediate CA。"
+            };
+            return Label::new(message)
+                .text_sm()
+                .text_color(rgb(p.muted))
+                .into_any_element();
+        }
+        let mut row = h_flex().gap_1().flex_wrap();
+        for ca in eligible {
+            let serial = ca.serial.clone();
+            let serial_for_click = serial.clone();
+            let mut button = Button::new(SharedString::from(format!("issue-parent-{serial}")))
+                .ghost()
+                .label(format!("{} {}", ca.role.label(), ca.dn))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.issue_parent = Some(serial_for_click.clone());
+                    cx.notify();
+                }));
+            if self.issue_parent.as_deref() == Some(serial.as_str()) {
+                button = button.primary();
+            }
+            row = row.child(button);
+        }
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(Label::new("签发 CA").text_sm().text_color(rgb(p.muted)))
+            .child(row)
+            .into_any_element()
     }
 
     fn render_issue_alg_selector(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
@@ -233,7 +281,7 @@ impl PkiAdminApp {
             .items_center()
             .child(Input::new(&self.p12_password).w(px(160.)))
             .child(Input::new(&self.p12_alias).w(px(110.)))
-            .child(Input::new(&self.p12_dir).w(px(150.)))
+            .child(Input::new(&self.p12_dir).flex_1().min_w(px(150.)))
             .child(
                 Button::new("p12-export")
                     .label("导出 P12")
@@ -269,7 +317,11 @@ impl PkiAdminApp {
                 v_flex()
                     .gap_1()
                     .child(Label::new("CSR (PEM)").text_sm().text_color(rgb(p.muted)))
-                    .child(Textarea::new(&self.csr).h(px(140.)).w_full()),
+                    .child(
+                        Textarea::new(&self.csr)
+                            .h(self.scaled_height(0.20, 140., 420.))
+                            .w_full(),
+                    ),
             )
             .child(self.render_issue_ku_eku(cx))
             .child(form_row(
