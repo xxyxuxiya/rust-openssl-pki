@@ -6,14 +6,27 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
 use pki_core::{ServiceStatus, APP_NAME};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use tower_http::trace::TraceLayer;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+mod error;
+mod issue;
+mod templates;
+#[cfg(test)]
+mod test_support;
 
 /// 默认监听地址（可由环境变量 `PKI_API_ADDR` 覆盖）。
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8083";
@@ -46,6 +59,8 @@ fn build_db_options() -> SqliteConnectOptions {
 struct AppState {
     /// SQLite 连接池。
     db: SqlitePool,
+    /// 签发 CA：启动时加载；失败时携带原因，签发接口返回 503。
+    ca: Arc<Result<issue::SigningCa, String>>,
 }
 
 #[tokio::main]
@@ -67,7 +82,20 @@ async fn main() {
         .max_connections(max_connections)
         .connect_lazy_with(build_db_options());
 
-    let app = build_router(AppState { db: pool });
+    let ca = match issue::load_signing_ca() {
+        Ok(ca) => {
+            info!(subject = %ca.subject_dn, "已加载签发 CA");
+            Ok(ca)
+        }
+        Err(error) => {
+            warn!(%error, "未加载签发 CA，签发接口将返回 503");
+            Err(error)
+        }
+    };
+    let app = build_router(AppState {
+        db: pool,
+        ca: Arc::new(ca),
+    });
 
     info!(addr = %listen_addr, app = APP_NAME, "REST API 服务启动");
     info!("数据库健康检查：http://{listen_addr}/api/v1/db/health");
@@ -94,6 +122,13 @@ fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/status", get(status))
         .route("/api/v1/db/health", get(db_health))
+        .route("/api/v1/templates", get(templates::list_templates))
+        .route("/api/v1/templates/{name}", get(templates::get_template))
+        .route(
+            "/api/v1/templates/{name}/preview",
+            post(templates::preview_template),
+        )
+        .route("/api/v1/certificates/issue", post(issue::issue_certificate))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -174,7 +209,10 @@ mod tests {
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_lazy_with(options);
-        AppState { db: pool }
+        AppState {
+            db: pool,
+            ca: Arc::new(Err("未配置签发 CA".to_owned())),
+        }
     }
 
     #[tokio::test]

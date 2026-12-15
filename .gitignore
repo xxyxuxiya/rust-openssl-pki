@@ -24,6 +24,7 @@ Thumbs.db
 *.log
 /data/
 /export/
+/dist/
 
 # SQLite 数据库文件
 *.db

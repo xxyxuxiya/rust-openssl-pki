@@ -13,7 +13,9 @@ use openssl::pkey::{HasPublic, Id, PKey, PKeyRef, Private};
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
-use openssl::x509::{X509Builder, X509Extension, X509Name, X509NameRef, X509Req, X509ReqBuilder};
+use openssl::x509::{
+    X509Builder, X509Extension, X509Name, X509NameRef, X509Req, X509ReqBuilder, X509,
+};
 use x509_cert::der::{Decode, Encode};
 
 use crate::utils::digest;
@@ -51,6 +53,33 @@ pub enum KeyUsageKind {
 }
 
 impl KeyUsageKind {
+    /// 由枚举名解析（与模板存储的字符串一致）。
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "DigitalSignature" => Self::DigitalSignature,
+            "NonRepudiation" => Self::NonRepudiation,
+            "KeyEncipherment" => Self::KeyEncipherment,
+            "DataEncipherment" => Self::DataEncipherment,
+            "KeyAgreement" => Self::KeyAgreement,
+            "KeyCertSign" => Self::KeyCertSign,
+            "CrlSign" => Self::CrlSign,
+            _ => return None,
+        })
+    }
+
+    /// 枚举名。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DigitalSignature => "DigitalSignature",
+            Self::NonRepudiation => "NonRepudiation",
+            Self::KeyEncipherment => "KeyEncipherment",
+            Self::DataEncipherment => "DataEncipherment",
+            Self::KeyAgreement => "KeyAgreement",
+            Self::KeyCertSign => "KeyCertSign",
+            Self::CrlSign => "CrlSign",
+        }
+    }
+
     fn apply(self, ku: &mut KeyUsage) {
         match self {
             Self::DigitalSignature => ku.digital_signature(),
@@ -76,6 +105,31 @@ pub enum EkuKind {
 }
 
 impl EkuKind {
+    /// 由枚举名解析（与模板存储的字符串一致）。
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "ServerAuth" => Self::ServerAuth,
+            "ClientAuth" => Self::ClientAuth,
+            "CodeSigning" => Self::CodeSigning,
+            "EmailProtection" => Self::EmailProtection,
+            "TimeStamping" => Self::TimeStamping,
+            "OcspSigning" => Self::OcspSigning,
+            _ => return None,
+        })
+    }
+
+    /// 枚举名。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ServerAuth => "ServerAuth",
+            Self::ClientAuth => "ClientAuth",
+            Self::CodeSigning => "CodeSigning",
+            Self::EmailProtection => "EmailProtection",
+            Self::TimeStamping => "TimeStamping",
+            Self::OcspSigning => "OcspSigning",
+        }
+    }
+
     fn apply(self, eku: &mut ExtendedKeyUsage) {
         match self {
             Self::ServerAuth => eku.server_auth(),
@@ -298,8 +352,8 @@ struct CertParams<'a> {
 
 /// 构建并签名一张证书。
 fn build_cert<T>(
-    subject: &X509Name,
-    issuer: &X509Name,
+    subject: &X509NameRef,
+    issuer: &X509NameRef,
     pubkey: &PKeyRef<T>,
     signer: &PKey<Private>,
     params: CertParams<'_>,
@@ -394,23 +448,41 @@ pub struct CsrInfo {
     pub spki_der: Vec<u8>,
 }
 
+/// 提取 X509Name 的（属性名, 属性值）序列。
+fn name_entries(name: &X509NameRef) -> Vec<(String, String)> {
+    name.entries()
+        .map(|entry| {
+            let nid = entry.object().nid();
+            let key = nid
+                .short_name()
+                .ok()
+                .or_else(|| nid.long_name().ok())
+                .unwrap_or("OID");
+            let value = entry
+                .data()
+                .to_string()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.data().as_slice()).into_owned());
+            (key.to_owned(), value)
+        })
+        .collect()
+}
+
 /// 用 OpenSSL 格式化 X509Name，便于展示。
 fn format_name(name: &X509NameRef) -> String {
-    let mut parts = Vec::new();
-    for entry in name.entries() {
-        let nid = entry.object().nid();
-        let key = nid
-            .short_name()
-            .ok()
-            .or_else(|| nid.long_name().ok())
-            .unwrap_or("OID");
-        let value = entry
-            .data()
-            .to_string()
-            .unwrap_or_else(|_| String::from_utf8_lossy(entry.data().as_slice()).into_owned());
-        parts.push(format!("{key}={value}"));
-    }
+    let parts: Vec<String> = name_entries(name)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
     parts.join(", ")
+}
+
+fn normalized_name(name: &X509NameRef) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = name_entries(name)
+        .into_iter()
+        .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    entries.sort_unstable();
+    entries
 }
 
 /// 生成 CSR（RSA/EC 通用），返回 PEM。
@@ -463,9 +535,9 @@ pub fn parse_csr(csr_pem: &str) -> Result<CsrInfo, X509Error> {
     })
 }
 
-fn issue_from_csr_params(
+fn issue_from_csr_params_with_issuer(
     ca_key: &PKey<Private>,
-    ca_dn: &str,
+    issuer: &X509NameRef,
     csr_pem: &str,
     days: u64,
     ca: bool,
@@ -484,12 +556,11 @@ fn issue_from_csr_params(
     }
 
     let subject = req.subject_name().to_owned().map_err(build_error)?;
-    let issuer = name_from_dn(ca_dn)?;
     // 证书公钥来自 CSR；签发者公钥来自 CA 私钥。OpenSSL 的 PKey<Private>
     // 同时实现了 HasPublic，可直接作为 set_pubkey 的输入。
     build_cert(
         &subject,
-        &issuer,
+        issuer,
         &leaf_key,
         ca_key,
         CertParams {
@@ -498,6 +569,62 @@ fn issue_from_csr_params(
             days,
             options,
         },
+    )
+}
+
+fn issue_from_csr_params(
+    ca_key: &PKey<Private>,
+    ca_dn: &str,
+    csr_pem: &str,
+    days: u64,
+    ca: bool,
+    path_len: Option<u8>,
+    options: &LeafOptions,
+) -> Result<String, X509Error> {
+    let issuer = name_from_dn(ca_dn)?;
+    issue_from_csr_params_with_issuer(ca_key, &issuer, csr_pem, days, ca, path_len, options)
+}
+
+/// 校验私钥与证书公钥是否匹配。
+pub fn key_matches_cert(key: &PKey<Private>, cert_pem: &str) -> Result<bool, X509Error> {
+    let cert = X509::from_pem(cert_pem.as_bytes())
+        .map_err(|e| X509Error::Parse(format!("证书解析失败：{e}")))?;
+    let cert_key = cert
+        .public_key()
+        .map_err(|e| X509Error::Parse(format!("证书公钥解析失败：{e}")))?;
+    let cert_der = cert_key.public_key_to_der().map_err(build_error)?;
+    let key_der = key.public_key_to_der().map_err(build_error)?;
+    Ok(cert_der == key_der)
+}
+
+/// 校验 CSR 主体 DN 与给定 DN 是否一致（按属性集合比较，忽略顺序、编码类型与空白差异）。
+pub fn csr_subject_matches_dn(csr_pem: &str, dn: &str) -> Result<bool, X509Error> {
+    let req = X509Req::from_pem(csr_pem.as_bytes()).map_err(|e| X509Error::Parse(e.to_string()))?;
+    let expected = name_from_dn(dn)?;
+    Ok(normalized_name(req.subject_name()) == normalized_name(&expected))
+}
+
+/// 用 CA 证书与私钥为 CSR 签发叶子证书，issuer 直接取自 CA 证书主体。
+pub fn issue_from_csr_with_ca_cert(
+    ca_key: &PKey<Private>,
+    ca_cert_pem: &str,
+    csr_pem: &str,
+    days: u64,
+    options: &LeafOptions,
+) -> Result<String, X509Error> {
+    if !key_matches_cert(ca_key, ca_cert_pem)? {
+        return Err(X509Error::Parse("CA 私钥与证书公钥不匹配".to_owned()));
+    }
+    let cert = X509::from_pem(ca_cert_pem.as_bytes())
+        .map_err(|e| X509Error::Parse(format!("CA 证书解析失败：{e}")))?;
+    issue_from_csr_params_with_issuer(
+        ca_key,
+        cert.subject_name(),
+        csr_pem,
+        days,
+        false,
+        None,
+        options,
     )
 }
 
@@ -791,5 +918,25 @@ mod tests {
             name_from_dn("not a dn"),
             Err(X509Error::InvalidDn(_))
         ));
+    }
+
+    #[test]
+    fn csr_subject_comparison_ignores_order_and_string_type() {
+        use openssl::x509::X509NameBuilder;
+
+        let key = crate::utils::keys::generate_ec_p256().unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("O", "Demo").unwrap();
+        name.append_entry_by_text("C", "CN").unwrap();
+        name.append_entry_by_text("CN", "perf.example.com").unwrap();
+        let mut req = X509ReqBuilder::new().unwrap();
+        req.set_version(0).unwrap();
+        req.set_subject_name(&name.build()).unwrap();
+        req.set_pubkey(&key).unwrap();
+        req.sign(&key, MessageDigest::sha256()).unwrap();
+        let csr_pem = String::from_utf8(req.build().to_pem().unwrap()).unwrap();
+
+        assert!(csr_subject_matches_dn(&csr_pem, "O=Demo,C=CN,CN=perf.example.com").unwrap());
+        assert!(!csr_subject_matches_dn(&csr_pem, "O=Demo,C=CN,CN=other.example.com").unwrap());
     }
 }
