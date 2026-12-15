@@ -137,6 +137,28 @@ pub fn issue(
         .map_err(|e| e.to_string())
 }
 
+/// 用 CA 证书与私钥为 CSR 签发叶子证书（issuer 取自 CA 证书主体）。
+pub fn issue_with_ca_cert(
+    ca_key: &LocalKey,
+    ca_cert_pem: &str,
+    csr_pem: &str,
+    days: u64,
+    options: &LeafOptions,
+) -> Result<String, String> {
+    x509::issue_from_csr_with_ca_cert(ca_key.pkey(), ca_cert_pem, csr_pem, days, options)
+        .map_err(|e| e.to_string())
+}
+
+/// 校验私钥与证书公钥是否匹配。
+pub fn key_matches_cert(key: &LocalKey, cert_pem: &str) -> Result<bool, String> {
+    x509::key_matches_cert(key.pkey(), cert_pem).map_err(|e| e.to_string())
+}
+
+/// 校验 CSR 主体 DN 与给定 DN 是否一致。
+pub fn csr_subject_matches_dn(csr_pem: &str, dn: &str) -> Result<bool, String> {
+    x509::csr_subject_matches_dn(csr_pem, dn).map_err(|e| e.to_string())
+}
+
 /// 用父 CA 私钥为 CSR 签发子 CA 证书（BasicConstraints CA=true）。
 pub fn issue_ca(
     ca_key: &LocalKey,
@@ -218,6 +240,44 @@ mod tests {
 
         let p12 = export_p12(&leaf_key, &leaf_pem, &[ca_pem], "changeit", "leaf").unwrap();
         assert!(!p12.is_empty());
+    }
+
+    #[test]
+    fn issue_with_ca_cert_uses_cert_subject_and_validates_pair() {
+        let (ca_key, ca_pem) =
+            create_self_signed_ca(KeyAlgorithm::EcP256, "CN=API CA,O=Demo,C=CN", 365, Some(0))
+                .unwrap();
+        let leaf_key = generate_key(KeyAlgorithm::EcP256).unwrap();
+        let csr = create_csr(&leaf_key, "CN=leaf.example.com,O=Demo,C=CN").unwrap();
+        let cert = issue_with_ca_cert(&ca_key, &ca_pem, &csr, 30, &LeafOptions::default()).unwrap();
+        let meta = cert_metadata(&cert).unwrap();
+        assert!(meta.issuer_dn.contains("API CA"));
+        assert!(key_matches_cert(&ca_key, &ca_pem).unwrap());
+
+        let other_key = generate_key(KeyAlgorithm::EcP256).unwrap();
+        assert!(!key_matches_cert(&other_key, &ca_pem).unwrap());
+        assert!(
+            issue_with_ca_cert(&other_key, &ca_pem, &csr, 30, &LeafOptions::default()).is_err()
+        );
+
+        assert!(csr_subject_matches_dn(&csr, "CN=leaf.example.com,O=Demo,C=CN").unwrap());
+        assert!(!csr_subject_matches_dn(&csr, "CN=other.example.com,O=Demo,C=CN").unwrap());
+    }
+
+    #[test]
+    fn key_usage_and_eku_names_roundtrip() {
+        for kind in [
+            x509::KeyUsageKind::DigitalSignature,
+            x509::KeyUsageKind::KeyCertSign,
+            x509::KeyUsageKind::CrlSign,
+        ] {
+            assert_eq!(x509::KeyUsageKind::from_name(kind.name()), Some(kind));
+        }
+        for kind in [x509::EkuKind::ServerAuth, x509::EkuKind::ClientAuth] {
+            assert_eq!(x509::EkuKind::from_name(kind.name()), Some(kind));
+        }
+        assert!(x509::KeyUsageKind::from_name("Unknown").is_none());
+        assert!(x509::EkuKind::from_name("Unknown").is_none());
     }
 
     #[test]

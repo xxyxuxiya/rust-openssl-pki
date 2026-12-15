@@ -5721,6 +5721,7 @@ dependencies = [
  "dotenvy",
  "http-body-util",
  "pki-core",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
